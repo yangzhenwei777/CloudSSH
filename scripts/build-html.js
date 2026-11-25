@@ -24,7 +24,6 @@ try {
   // Dependencies are installed explicitly by developers/CI. Keeping installs out
   // of the build makes production artifacts deterministic and offline-buildable.
   // Windows 沙箱下 .bin/*.cmd 不能由 execFileSync 直接执行，改用 Node 调包内 JS 入口。
-  // 其他平台保留原有的 .bin 调用方式，构建产物保持一致。
   if (process.platform === 'win32') {
     execFileSync(process.execPath, [path.join(frontendDir, 'node_modules', 'typescript', 'bin', 'tsc')], {
       cwd: frontendDir,

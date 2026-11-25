@@ -7,6 +7,7 @@ import {
   type McpActivity,
   type McpPrincipal,
 } from '../mcp-schema';
+import { isRestrictedTcpPort } from '../tcp-port-policy';
 import { checkHostResolved } from './dns-check';
 import { SSHSession, type SSHSessionClient } from './ssh-session';
 import { isValidTunnelHostname, TunnelWebSocketStream } from './tunnel-stream';
@@ -17,6 +18,7 @@ import { mcpList, mcpRead, mcpWrite, withMcpSftp } from './mcp-sftp';
 
 type Connection = {
   hash: string;
+  jumpIds?: number[];
   sessions: SSHSession[];
   transports: { close(): void }[];
   final?: SSHSession;
@@ -25,9 +27,6 @@ type Connection = {
   expiresAt: number;
   controller?: AbortController;
 };
-const BLOCKED_PORTS = [
-  23, 80, 443, 25, 465, 587, 110, 143, 993, 995, 3306, 5432, 6379, 9200, 11211, 27017, 5060,
-];
 const silentClient: SSHSessionClient = { readyState: 1, send() {}, close() {} };
 function closeConnection(connection: Connection) {
   connection.controller?.abort();
@@ -66,12 +65,19 @@ export class MCPExecutionDO {
     if (this.connections.size) await this.state.storage.setAlarm(now + MCP_CONNECTION_IDLE_MS);
   }
   async fetch(request: Request): Promise<Response> {
-    if (new URL(request.url).pathname === '/invalidate') {
-      for (const connection of this.connections.values()) closeConnection(connection);
-      this.connections.clear();
-      await this.state.storage.deleteAlarm();
+    const path = new URL(request.url).pathname;
+    const invalidate = /^\/invalidate(?:\/([1-9]\d*))?$/.exec(path);
+    if (request.method === 'POST' && invalidate) {
+      const serverId = invalidate[1] ? Number(invalidate[1]) : null;
+      for (const [id, connection] of this.connections) {
+        if (serverId !== null && id !== serverId && !connection.jumpIds?.includes(serverId)) continue;
+        this.connections.delete(id);
+        closeConnection(connection);
+      }
+      if (!this.connections.size) await this.state.storage.deleteAlarm();
       return Response.json({ success: true });
     }
+    if (request.method !== 'POST' || path !== '/execute') return new Response(null, { status: 404 });
     const body = await request.json<{
       token: string;
       modeTag: string;
@@ -174,6 +180,7 @@ export class MCPExecutionDO {
         }
         const config = await configResponse.json<SSHConnectionConfig>();
         controller.signal.throwIfAborted();
+        current.jumpIds = config.jumpHosts?.map((hop) => hop.serverId);
         const hash = await mcpHash(JSON.stringify(config));
         controller.signal.throwIfAborted();
         if (current.hash !== hash || !current.final?.isOperational()) {
@@ -323,7 +330,7 @@ export class MCPExecutionDO {
           !Number.isInteger(node.port) ||
           node.port < 1 ||
           node.port > 65535 ||
-          BLOCKED_PORTS.includes(node.port)
+          isRestrictedTcpPort(node.port)
         )
           throw new Error('blocked_port');
       }
@@ -363,7 +370,6 @@ export class MCPExecutionDO {
         client,
         transport,
         node,
-        true,
         false,
         undefined,
         undefined,

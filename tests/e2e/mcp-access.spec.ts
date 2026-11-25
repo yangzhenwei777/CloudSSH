@@ -1,5 +1,6 @@
 import { expect, test, type Page } from './fixtures';
 import AxeBuilder from '@axe-core/playwright';
+import { revealMcpGrant } from './helpers';
 const server = { id: 1, user_id: 1, name: 'Access test server', host: 'ssh.example.com', port: 22,
   username: 'deploy', auth_method: 'password', tags: [], os: null, created_at: '', updated_at: '' };
 const token = 'SAVED-ACCOUNT-TOKEN'; const clientId = 'SERVICE-ID.access'; const secret = 'SERVICE-SECRET';
@@ -41,6 +42,7 @@ async function fillAccess(page: Page) {
 test('Access credentials are explicitly saved with the unique account configuration and can be exported again after reopening', async ({ page }) => {
   const state = await setup(page); await page.goto('/?lang=en-US'); await open(page);
   await expect(page.locator('#mcp-access-guide')).toHaveAttribute('open', '');
+  await revealMcpGrant(page, 1);
   await page.locator('input[data-server-id="1"][value="read"]').check();
   await page.locator('#mcp-save-config').click(); expect(state.writes).toHaveLength(0);
   await page.locator('#mcp-access-client-id').fill(clientId); await page.locator('#mcp-access-client-secret').fill(secret);
@@ -57,21 +59,30 @@ test('Access credentials are explicitly saved with the unique account configurat
   await expect(page.locator('#mcp-client-config')).toHaveCount(0);
   await expect(page.locator('#mcp-access-guide')).not.toHaveAttribute('open', '');
   await page.locator('#mcp-view-config').click(); await expect(page.locator('#mcp-client-config')).toHaveValue(new RegExp(secret));
+  await revealMcpGrant(page, 1);
   await page.locator('input[data-server-id="1"][value="context"]').check(); await page.locator('#mcp-save-config').click();
   await expect.poll(() => state.writes.length).toBe(2);
   expect(state.writes[1]).toEqual({ grants: [{ serverId: 1, scopes: ['read', 'context'] }] });
   expect(await page.evaluate(() => JSON.stringify([localStorage, sessionStorage]))).not.toMatch(/SERVICE-SECRET|SAVED-ACCOUNT-TOKEN/);
 });
 
-for (const [locale, caption] of [['zh-CN', 'Cloudflare Access 连接'], ['zh-TW', 'Cloudflare Access 連線'], ['en-US', 'Cloudflare Access connection']]) {
+for (const [locale, caption, title] of [
+  ['zh-CN', 'Cloudflare Access 连接', '外部AI助手MCP设置'],
+  ['zh-TW', 'Cloudflare Access 連線', '外部AI助理MCP設定'],
+  ['en-US', 'Cloudflare Access connection', 'External AI assistant MCP settings'],
+]) {
   test(`compact Access guide and theme controls (${locale})`, async ({ page }) => {
     await setup(page); await page.goto(`/?lang=${locale}`); await open(page);
+    await expect(page.locator('#mcp-title')).toHaveText(title);
+    await expect(page.locator('#user-space-header-actions [data-mcp-open]')).toHaveAttribute('aria-label', title);
+    await expect(page.locator('#ai-config-btn svg[data-assistant-glyph="agent"]')).toBeAttached();
     await expect(page.locator('#mcp-access-guide > summary')).toHaveText(caption);
     await expect(page.locator('#mcp-access-guide')).toContainText('Service Auth');
     for (const link of await page.locator('#mcp-access-guide a').all()) await expect(link).toHaveAttribute('rel', 'noopener noreferrer');
     expect(await page.locator('#mcp-dialog').evaluate(node => node.scrollWidth > node.clientWidth + 1)).toBe(false);
     expect(await page.locator('#mcp-access-client-secret').evaluate(node => parseFloat(getComputedStyle(node).fontSize))).toBeGreaterThanOrEqual(16);
     expect((await new AxeBuilder({ page }).include('#mcp-dialog').analyze()).violations).toEqual([]);
+    await page.keyboard.press('Escape'); await expect(page.locator('#mcp-dialog')).toHaveCount(0);
   });
 }
 
@@ -90,7 +101,8 @@ test('MCP and Agent share header, field and footer components in all themes', as
     await page.evaluate(async name => { const { applyBuiltInTheme } = await (window as any).eval("import('/src/theme.ts')"); applyBuiltInTheme(name); }, theme);
     const style = await page.locator('.mcp-dialog__panel').evaluate(node => {
       const css = getComputedStyle(node); return { color: css.color, background: css.backgroundColor,
-        radius: parseFloat(css.borderTopLeftRadius), shadow: css.boxShadow, filter: css.backdropFilter };
+        radius: parseFloat(css.borderTopLeftRadius), shadow: css.boxShadow, filter: css.backdropFilter,
+        mobile: matchMedia('(max-width: 767px), (max-width: 1180px) and (pointer: coarse)').matches };
     });
     colors.add(style.background);
     const components = await page.evaluate(() => {
@@ -99,6 +111,8 @@ test('MCP and Agent share header, field and footer components in all themes', as
         return keys.map(key => style.getPropertyValue(key));
       };
       return {
+        mcpSurface: css('.mcp-dialog__panel', ['background-color', 'backdrop-filter']),
+        agentSurface: css('#agent-panel', ['background-color', 'backdrop-filter']),
         mcpHeader: css('.mcp-dialog .assistant-panel-header', ['height','padding-left','background-color','border-bottom-color']),
         agentHeader: css('#agent-panel .assistant-panel-header', ['height','padding-left','background-color','border-bottom-color']),
         mcpTitle: css('#mcp-title', ['font-family','font-size','font-weight','letter-spacing','color']),
@@ -113,7 +127,14 @@ test('MCP and Agent share header, field and footer components in all themes', as
     expect(components.mcpTitle).toEqual(components.agentTitle);
     expect(components.mcpField).toEqual(components.agentField);
     expect(components.mcpFooter).toEqual(components.agentFooter);
-    if (theme === 'liquid-glass') { expect(style.filter).toContain('blur'); expect(style.radius).toBeGreaterThan(0); expect(style.background).toContain('0.96'); }
+    if (theme === 'liquid-glass') {
+      // Liquid material lives on the outer shells; other themes use the Agent's inner surface.
+      expect(components.mcpSurface).toEqual(components.agentSurface);
+      expect(style.filter).toContain('blur');
+      expect(style.radius).toBeGreaterThan(0);
+      if (style.mobile) expect(style.background).toBe('rgb(255, 255, 255)');
+      else expect(style.background).toContain('0.96');
+    }
     await expect(page.locator('#mcp-save-config')).toBeVisible();
     expect(await page.locator('#mcp-dialog').evaluate(node => node.scrollWidth > node.clientWidth + 1)).toBe(false);
   }
