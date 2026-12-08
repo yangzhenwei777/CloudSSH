@@ -13,7 +13,7 @@
 
 CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users connect to SSH servers through a browser-based terminal UI with integrated SFTP file management and AI Agent assistant.
 
-当前版本：`2.12.4`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
+当前版本：`2.14.6`；根目录与 `frontend/package.json` 版本必须同步，更新说明见 `CHANGELOG.md`。
 
 ## Architecture
 
@@ -29,6 +29,9 @@ CloudSSH is a serverless Web SSH terminal built on Cloudflare Workers. Users con
 src/
 ├── worker/           # Cloudflare Worker entry and Durable Objects
 │   ├── index.ts      # Main worker entry (request routing, bounded in-memory SSH rate limiting)
+│   ├── mobile-discovery.ts / mobile-api.ts / mobile-data.ts # HTTPS 网页设备管理、原生签名路由与本人数据白名单
+│   ├── mobile-authority.ts / mobile-auth-proof.ts # MobileAuthDO、一次性配对、设备密钥、逐请求防重放和撤销
+│   ├── mobile-direct-ssh.ts / mobile-envelope.ts # 在所属 UserDB 内封装选中目标的连接凭据，不新增中继
 │   ├── html-cache.ts # HTML ETag 计算与 304 协商缓存响应构造
 │   ├── version-check.ts # 官方 main 版本检查、有界读取与缓存
 │   ├── durable-object.ts  # SSHSessionDO - manages SSH sessions
@@ -41,13 +44,16 @@ src/
 │   ├── share-audit-writer.ts    # 分享审计事件投递、防抖刷新与关闭留痕
 │   ├── direct-tcpip-stream.ts # RFC 4254 direct-tcpip 背压字节流，用于嵌套 SSH 跳板链
 │   ├── tunnel-stream.ts       # 出站 Cloudflare 隧道 WebSocket 全双工流适配器
-│   ├── sftp-handler.ts    # SFTP ops, bounded upload/resume/checksum, concurrent download, recursive deletion
+│   ├── sftp-handler.ts    # SFTP ops, bounded upload/resume/checksum, concurrent download, streaming ZIP archive download, recursive deletion
+│   ├── sftp-zip.ts        # O(1) 载荷内存流式 ZIP 2.0 写入器（STORE + Bit 3 数据描述符 + UTF-8 + Zip-Slip 防护）
+│   ├── sftp-archive-budget.ts # 打包下载整棵树的条目/内存/请求/深度/总字节/时间预算
 │   ├── sftp-delete-budget.ts # 整棵删除树的条目/估算内存/请求/深度/时间预算
 │   ├── user-db.ts    # UserDBDO - 用户存储与持久化记忆队列 Alarm 消费
 │   ├── server-memory-store.ts # 统一记忆存储、基本版本检查与 Alarm 后台重试
 │   ├── server-tags.ts # 服务器标签规范化与 SQLite JSON 序列化
 │   ├── os-detect.ts  # 远端操作系统输出解析、规范 key 与持久化白名单
-│   ├── auth.ts       # 认证模式解析（单管理员密码/GitHub 互斥）+ OAuth 流程 + Session 中间件 + 密码登录
+│   ├── auth.ts       # 认证模式解析、OAuth、会话与单管理员密码登录
+│   ├── admin-binding.ts / admin-binding-state.ts # 管理员 GitHub 绑定/换绑、一次性 OAuth 意图与 -1 UserDB 权威映射
 │   ├── mcp.ts / mcp-auth.ts / mcp-tools.ts # 无状态 MCP、个人 Token 入口与工具 schema
 │   ├── mcp-execution.ts # MCPExecutionDO：无头 exec/SFTP 与短空闲有界连接池
 │   ├── mcp-store.ts / mcp-sftp.ts # Token 摘要、近期活动与有界文本文件操作
@@ -57,6 +63,7 @@ src/
 │   ├── agent/        # AI Agent system
 │   │   ├── core.ts       # Responses Agent orchestration, run lifecycle, safe tool execution
 │   │   ├── responses-client.ts # 唯一 Responses HTTP/SSE、原生续接、有界能力兼容与严格完成语义
+│   │   ├── responses-provider-presets.ts # 按规范 HTTPS 来源及限定路径匹配的内置服务商请求头预设
 │   │   ├── responses-errors.ts # 上游错误参数分类与 Retry-After（不保留原始错误正文）
 │   │   ├── context.ts    # 普通会话、原生工具配对、历史编辑与近期交互保留
 │   │   ├── context-limits.ts # 上下文大小限制与共享 Token 估算
@@ -97,10 +104,12 @@ src/
 ├── agent-session-state.ts # 同一 SSH 会话内 Agent 短线恢复状态类型、32K 字符上限与前端校验
 ├── server-memory-schema.ts # Unified server memory schema for work logs and knowledge entries
 ├── share-resume-schema.ts  # One-time share session re-attach challenge and resume token schema
+├── sftp-download-policy.ts # Browser/Worker shared SFTP archive download limits, path validation, and zip naming
 ├── sftp-upload-policy.ts   # Browser/Worker shared bounded upload windows, write concurrency and progress ACK policy
 ├── terminal-output-policy.ts # Browser/Worker shared terminal output in-flight limit and receipt ACK deadlines
 ├── theme-schema.ts   # Theme V4 shared validation（外观/背景/效果/版式模块、白名单与读性遮罩下限）
 ├── snippet-schema.ts # Command snippet shared validation, limits, and normalization (UserDBDO + localStorage)
+├── credential-schema.ts # SSH 凭据库共享校验、限额与元数据 DTO（仅 password/publickey，禁止原地改类型）
 ├── mobile-shortcuts-schema.ts # 移动端终端快捷键共享定义、预设池与 Schema 校验纯函数
 └── types.ts          # Shared TypeScript type definitions
 
@@ -119,7 +128,8 @@ frontend/
 │   ├── terminal-text.ts   # 终端等宽文本宽度计算（CJK 全角/Emoji 占 2 列）
 │   ├── network-quality.ts # 双段延迟阈值与网络质量分级（good/fair/poor）
 │   ├── clipboard.ts       # Clipboard API 写入与旧版 execCommand 回退
-│   ├── ui-feedback.ts     # 轻量通知/toast 反馈组件
+│   ├── ui-feedback.ts     # 轻量通知/toast 与通用确认/输入对话框
+│   ├── app-modal.css / modal-ui.ts # 共用主题弹窗外观与三语标题/关闭控件
 │   ├── host-display.ts    # IPv4/IPv6 字面量校验与隐私掩码文本
 │   ├── os-icons.ts        # 操作系统品牌图标（内嵌 simple-icons SVG）
 │   ├── port.ts            # 端口解析与 1-65535 校验
@@ -132,6 +142,7 @@ frontend/
 │   ├── auth-challenge-dialog.ts # RFC 4256 multi-round authentication prompt UI
 │   ├── mobile-terminal.ts # Mobile viewport, shortcut toolbar, clipboard and landscape controller
 │   ├── mobile-shortcuts-manager.ts # 移动端快捷键管理器与可视化配置弹窗（云端同步 + 本地镜像双写）
+│   ├── mobile-devices.ts # 网页一次性绑定二维码、六位确认、逐设备管理；本地 qrcode-generator@2.0.4，无第三方二维码服务
 │   ├── mobile-input.ts    # Pure iOS IME diff and one-shot modifier helpers
 │   ├── known-hosts.ts     # 已验证主机指纹消息校验、本地/云端 TOFU 持久化
 │   ├── device-identity.ts # 分享会话秒级恢复设备非可导出 ECDSA P-256 身份密钥生成与持久化校验
@@ -153,7 +164,8 @@ frontend/
 │   ├── password-stretch.ts # 单管理员密码登录浏览器端 PBKDF2 预拉伸（server relief，原始密码不出浏览器）+ 哈希生成纯函数
 │   ├── admin-hash-generator.ts # 管理员密码哈希浏览器内生成器对话框（Dashboard-only 部署无需本地 Node 工具）
 │   ├── api-errors.ts      # 统一 API 错误解析与脱敏展示纯函数
-│   ├── server-list.ts     # Server UI (tags, search, responsive 6/6/3-card pagination, CRUD/connect/duplicate)
+│   ├── server-list.ts     # Server UI (tags, search, responsive 6/6/3-card pagination, CRUD/connect/duplicate, 凭据库引用)
+│   ├── credential-manager.ts # SSH 凭据库管理弹窗（私钥指纹校验/复制、轮换确认、引用计数与删除拦截）
 │   ├── share-manager.ts   # Owner UI for creating, revoking, and auditing one-time shares
 │   ├── share-session.ts   # Public one-time share landing and claim flow
 │   ├── custom-theme-manager.ts # 多套自定义主题库管理与交互对话框
@@ -256,7 +268,7 @@ The frontend is **NOT** served separately in production. The build process:
 
 ## Durable Objects
 
-Four Durable Objects handle state:
+Six Durable Objects handle state:
 
 1. **SSHSessionDO** (`src/worker/durable-object.ts`)
    - Manages WebSocket ↔ TCP socket connections
@@ -276,6 +288,14 @@ Four Durable Objects handle state:
    - One operation per server, no unbounded queue; idle connections expire through Alarm after about 60 seconds
    - Bound via `MCP_EXECUTION` in both environments; append-only SQLite migration `v3`
 
+5. **RdpAuthorityDO** (`src/worker/rdp-device-auth.ts`)
+   - Owns the deployment-local RDP device-envelope signing root; generated once on demand, never exported or configured as a Secret
+   - Bound via `RDP_AUTHORITY` in both environments; append-only SQLite migration `v4`; UserDBDO owns verified device registrations and hibernatable presence
+
+6. **MobileAuthDO** (`src/worker/mobile-authority.ts`)
+   - Owns bounded, three-minute QR invitations (only hashes), pairing approval, public device keys and replay windows. No bearer tokens or accounts’ SSH/RDP secrets.
+   - Bound via `MOBILE_AUTH` in both environments; append-only SQLite migration `v5`. Same-origin Web owner signs off with phone-displayed code; a paired device only signs native routes, never Web login, and an old browser-login prototype cannot elevate into a binding. Revocation removes that device and all its scopes, including pending SSH credentials.
+
 ## Environment Variables
 
 Required for optional features (configured in `wrangler.toml` or Cloudflare Dashboard):
@@ -286,6 +306,7 @@ Required for optional features (configured in `wrangler.toml` or Cloudflare Dash
 - `TURNSTILE_SECRET` / `TURNSTILE_SITEKEY` - Bot verification（默认不部署，用户自行选择加入；经 Git/CLI 部署的实例建议 SECRET 用 Dashboard Secret 类型——Secret 不受 wrangler 部署覆盖）
 - `BASE_URL` - OAuth callback URL
 - `DEBUG_MODE` - Optional; `true` appends debug info to API responses（wrangler.toml `[vars]` 已声明 `DEBUG_MODE`）
+- `MOBILE_API_ENABLED` - Optional off switch. No new variables required: pairing is default for HTTPS GitHub/administrator password deployments with `MOBILE_AUTH`. `false` pauses only mobile routes. Anonymous and site Access modes are not supported; never bypass Access. See [mobile device pairing](docs/mobile-demo.md).
 - `IDLE_TIMEOUT` - Optional; user inactivity idle timeout duration (e.g. `30m`, `1h`, `1800`; defaults to `30m`; `0` disables idle timeout)。wrangler.toml `[vars]` 默认下发 `"30m"`，自定义请改配置文件
 - `ADMIN_PASSWORD_HASH` - Optional; 单管理员密码登录（`pbkdf2$sha256$<iterations>$<salt>$<verifier>`）。生成方式：部署后站点页脚「管理员密码登录设置」浏览器内生成（主路径，无需本地工具）或 `pnpm run hash-password`。非空即启用密码模式：与 GitHub OAuth 互斥且优先级更高，全实例仅本地管理员一个账号；置空/删除即刻退回 GitHub 模式
 
@@ -299,7 +320,8 @@ Required for optional features (configured in `wrangler.toml` or Cloudflare Dash
 | `/api/auth/callback` | GET | No | OAuth callback, creates user + session |
 | `/api/auth/logout` | POST | No | Logout, clears session |
 | `/api/auth/me` | GET | Yes | Returns current user info |
-| `/api/auth/password/login` | POST | No | 单管理员密码登录（密码模式专用；同源 Origin 校验 + Turnstile 可选 + DO 持久化节流 + 恒时比对） |
+| `/api/auth/password/login` | POST | No | 单管理员密码登录（同源 Origin 校验 + Turnstile 可选 + DO 持久化节流 + 恒时比对）；已绑定则进入 GitHub 用户库 |
+| `/api/auth/admin/github[/start]` | GET/POST/DELETE | Yes | HTTPS 管理员绑定状态、重验密码开始、明确确认或取消；复用已有 GitHub 回调 URL，各阶段按会话及绑定代际隔离 |
 | `/api/servers` | GET/POST | Yes | List or create saved servers（含 `tags` 与可选 `jump_server_id`） |
 | `/api/servers/:id` | PUT/DELETE | Yes | 更新或删除服务器；删除受所有权、跳板和分享门控，事务清理该服务器的记忆、MCP 授权及近期操作 |
 | `/api/servers/:id/connect` | POST | Yes | Generate one-time-token, return WebSocket URL |
@@ -326,10 +348,16 @@ Required for optional features (configured in `wrangler.toml` or Cloudflare Dash
 | `/api/health` | GET | No | Health check |
 | `/api/version` | GET | No | 官方 main 最新稳定版本（缓存元数据，失败返回 latestVersion: null） |
 | `/api/config` | GET | No | Feature flags (turnstile, GitHub auth enabled) |
+| `/api/mobile/v1/capabilities` | GET HTTPS | No login | Reports pairing support without identity; unsupported modes/unknown routes are JSON 404. |
+| `/api/mobile/v1/owner/pairings[/:id][/approve]`, `/owner/devices[/:id]` | GET/POST/DELETE HTTPS | Existing Web account, strict same-origin writes | Create QR, verify the six digits shown on the phone, list/revoke each paired installation. |
+| `/api/mobile/v1/pair/claim`, `/pair/status`, `/device` | POST/GET/DELETE HTTPS | One-time QR/key proof or signed request | Pending claim can only check status or cancel. No extra mobile sign-in or cookies. |
+| `/api/mobile/v1/me`, `/servers`, `/data/*` | GET HTTPS | Signed device | Own account only, whitelisted data and no list secrets. `PUT /servers/:id` only changes name/tags with revision compare-and-swap. |
+| `/api/mobile/v1/grants/{challenge,redeem}`, `/rdp/:id/connection` | POST HTTPS | Signed device | Automatic on-demand credential envelope for one pinned direct target. No RDP browser ticket or extra user consent. |
 | `/api/cf-ssh-ca/sign` | POST | Same-Origin | Cloudflare Zero Trust 原生 SSH CA 证书签发代理 |
 | `/mcp` | POST | Personal Bearer Token | 无状态 Streamable HTTP：server_list / ssh_exec / sftp_list / sftp_read / sftp_write / session_output；GET/DELETE 返回 405 |
 | `/api/mcp/config` | GET/POST/PUT | Yes | 唯一配置元数据、首次幂等生成或修改逐服务器权限；无到期/撤销 |
-| `/api/mcp/config/credentials` | POST | Yes | 所有者明确复制/查看时解密返回保存的凭据，普通GET不下发 |
+| `/api/mcp/config/credentials` | POST | Yes | 所有者明确复制时解密返回当前凭据，普通 GET 不下发 |
+| `/api/mcp/config/rotate` | POST | Yes + Same-Origin | 按当前 `expectedId` 原子轮换个人密钥，旧 Key 立即失效 |
 | `/api/mcp/context` | POST | Yes | 所有者主动开启/关闭或查询单标签页最近输出共享 |
 | `/api/mcp/activity` | GET | Yes | 有界近期活动摘要，不含命令/输出，不是审计 |
 
@@ -349,7 +377,7 @@ pnpm run verify      # typecheck + test + build:frontend + test:e2e 完整门禁
 - E2E 首次运行需安装浏览器：`pnpm exec playwright install chromium webkit`。
 - Playwright CI 默认 2 个 worker 和完整 Chromium / 移动 WebKit；仅 `test` push 可通过 `bash scripts/push-test.sh --e2e=chromium` 或 `--e2e=skip` 显式缩小当次 E2E 范围，不影响 PR、手动验证或 `main`。所选项目保留全部用例、最多 2 次重试、首次重试 trace 与失败截图。HTML 报告位于 `playwright-report/`，JSON 位于 `test-results/results.json`；E2E 实际执行成功或失败时在部署密钥注入前上传两目录，保留 7 天（取消/未执行时不上传），不通过 `continue-on-error` 放行失败。可用 `CI=true pnpm exec playwright test --workers=1` 对照/回退排查；以同类 runner 的多轮耗时和稳定性评估，不预设提速比例，详见 `tests/README.md`。
 - E2E spec 统一从 `tests/e2e/fixtures.ts` 导入 `test` / `expect`。自动 context 级基础 Mock 仅放行初始化 GET；业务接口及写操作须显式按方法 Mock，未声明请求即使被前端 catch 也会使测试失败并附脱敏路径证据。`tests/e2e-fixtures.test.ts` 防止 spec 绕过 fixture（详见 `tests/README.md`）。
-- Playwright 使用全新 `--mode e2e --strictPort` Vite（不复用普通开发服务），E2E 禁用 Worker 代理和 Service Worker；`frontend/e2e-server.ts` 对漏网 API 返回带标记的 501 JSON，而非 SPA HTML，守卫同时捕获 `route.continue()` 绕过。生产构建与正常开发代理不受影响。
+- Playwright 使用全新 `--mode e2e --strictPort` Vite（不复用普通开发服务）。默认 4173 不自动漂移；本地可显式用 `CLOUDSSH_E2E_PORT` 指定回环测试源，WebSocket 与重定向夹具须使用同一源。E2E 禁用 Worker 代理和 Service Worker；`frontend/e2e-server.ts` 对漏网 API 返回带标记的 501 JSON，而非 SPA HTML，守卫同时捕获 `route.continue()` 绕过。生产构建与正常开发代理不受影响。
 - 新增前端文案必须同时提供 zh-CN/zh-TW/en-US 词条，`i18n.test.ts` 会校验多端词条对齐。
 
 ## Git 工作流规范
@@ -449,7 +477,9 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 
 38. **Cloudflare 隧道连接（Cloudflare Tunnel WebSocket Carrier & Zero Trust Access）** - 为无公网 IP、无跳板机的内网服务器提供直连能力。底层通过 Cloudflare Tunnel 的 WebSocket Carrier 机制传输原始 SSH 二进制字节流；`src/worker/tunnel-stream.ts`（`TunnelWebSocketStream`）将出站 WebSocket 桥接为 WHATWG Streams，上层 SSH 协议栈完全复用。**载体消息边界**：cloudflared 2026.9.3/2026.10.0 的 TCP-over-WebSocket 路径经 `stream.Pipe` 使用 16KiB 复制缓冲，`websocket.Conn.Read` 读取整个消息后仅 `copy(reader, data)`、不保留超出部分；因此 `TunnelWebSocketStream` 必须在 **SSH 加密后**将每条出站 WebSocket 二进制消息限制为 ≤16KiB，并按原顺序完整发送所有尾片。SSH 通道载荷上限不含包头、padding、MAC/tag，单独缩小该上限不能替代载体分帧；此限制仅属于隧道适配器，不得施加到直连 TCP。**有界上传流水线**：`src/sftp-upload-policy.ts` 为前后端参数的唯一来源；隧道保留 32KiB SFTP 分片，允许 16 个并发写请求（512KiB 在途），浏览器确认窗口从 256KiB 启动、下限 128KiB、上限 2MiB、增量 128KiB，Worker 每确认 32KiB 即发送进度 ACK；进度阈值必须小于等于最小窗口以避免等待死锁。直连保持 128KiB 分片、16 并发（2MiB）、2–8MiB 启动/最大窗口与 256KiB ACK；大载体消息现有 2ms 节奏保留，放宽上传流水线不得绕过 16KiB 加密后消息边界。安全守卫与生命周期：隧道域名必须为合法的标准公开域名（`isValidTunnelHostname`，排除内网 IP 与单级主机名），经 DoH（`dns-check.ts`）严格检验非保留地址；出站握手 `fetch` 必须显式 `redirect: 'manual'`（默认 follow 会跟随 Zero Trust 的 302 到登录页而使 3xx 诊断分支失效，并把 Service Token 转发给重定向目标）；隧道连接不支持跳板机（`jump_server_id` 必须为 null）；隧道连接免除直连 TCP 443 端口拦截；流关闭时显式解绑事件监听器；支持 Cloudflare Zero Trust 的 Service Token（`cf_access_client_id` 与经过 AES-GCM 行级加密的 `cf_access_client_secret`，前端支持一键清除已存密钥）；隧道模式跳过自动 IPinfo 推断以保护私有域名隐私，但允许用户手动指定 DO 区域（Location Hint）以就近调度并消除跨洋三角路由；卡片显示 CF 隧道标识与域名快捷复制；隧道模式下服务器表单隐藏端口字段（域名输入占满整行），卡片仅展示域名不显示端口——连接只看域名，实际 SSH 端口由内网 cloudflared ingress 配置决定，端口字段仅作存储记录（缺省时保存回落 22）。
 
-39. **单管理员密码登录（与 GitHub OAuth 互斥，密码优先）** - 认证模式由环境变量在部署时决定，运行时单一激活：`ADMIN_PASSWORD_HASH` 非空即密码模式（优先级最高，GitHub 配置原地保留但路由 501 禁用，前端入口整体替换为管理员登录）；置空/删除即刻退回 GitHub 模式（GitHub 侧配置与数据零影响）；哈希非空但格式损坏 → fail closed（登录 500、`/api/config` 暴露 `passwordHashInvalid`、前端错误面板），**绝不静默回退**。本地管理员使用哨兵 `github_id = -1`（GitHub ID 恒为正数无碰撞）路由到专属 UserDBDO 实例 `idFromName('-1')`，零数据迁移；首次登录幂等 upsert 唯一用户行，密码模式下 GitHub OAuth 回调被 501 堵死（唯一的建用户入口），单用户排他性由“不存在注册路径”天然保证。会话令牌格式 `-1:<fp8>:<randomHex>`（fp8 = 哈希串 SHA-256 前 8 hex，内嵌密码代际指纹）：换 `ADMIN_PASSWORD_HASH` 即全灭旧会话，`getAuthenticatedUser` 在 Worker 侧校验指纹，无需 DO 清理。**双向模式门**：密码模式拒绝 GitHub 会话/一次性令牌，GitHub/匿名模式拒绝哨兵会话/令牌（`getAuthenticatedUser` + `/api/ssh` token 路径两处，防止模式切换后旧凭据残活）。登录验证采用客户端预拉伸（server relief）：浏览器按 `/api/config` 公开参数（盐/迭代数非机密）在本地跑 PBKDF2（Free 套餐 10ms CPU 上限使服务端高强度 KDF 不可行），Worker 仅做一次 SHA-256 + 恒时比对（`timingSafeEqualBytes` 手写恒时比较，勿改回非常时比较），原始密码永不离开浏览器；哈希生成入口（模式感知）：仅匿名模式（未配置任何登录方式）显示认证页脚「管理员密码登录设置」链接——GitHub 模式（含 `REQUIRE_AUTH` 强制面板）一律隐藏，既有用户升级后界面零变化；`#password-setup` URL 路由全模式可用（`main.ts` init 消费后从地址栏清除，README 引导 GitHub 实例切换与密码轮换）；坏哈希面板保留「重新生成」链接。生成器（`admin-hash-generator.ts`）供 Dashboard-only 部署用户在浏览器内用自定义密码生成，密码同样不出浏览器；另配 `scripts/hash-password.mjs`（本地 CLI）；生成器（`buildAdminPasswordHash`）、登录预拉伸（`stretchAdminPassword`）、服务端 `parseAdminPasswordHash` 与脚本四方口径必须一致（`tests/worker/password-auth.test.ts` 守护，格式 `pbkdf2$sha256$<iterations>$<salt-b64url>$<verifier-b64url>`）。防爆破三道防线：同源 Origin 校验（防跨站登录 CSRF）→ Turnstile（已配置时必验）→ 哨兵 DO 持久化登录节流（5 次连败后指数退避 60s×2^n 封顶 15 分钟，跨 isolate 权威；Worker 恒时比对后的布尔结果通过同一次 DO `attempt` 请求检查锁定并记账，中间不含异步等待，锁定期间即使密码正确也不重置；连败超 15 分钟衰减重置；公网部署建议开启 Turnstile，否则攻击者可持频造成持续锁定骚扰）。密码模式**不改变匿名 SSH 行为**，需强制登录请配合 `REQUIRE_AUTH=true`。模式切换为平行数据宇宙：密码模式期间新建数据留在哨兵 DO，切回 GitHub 不合并（旧 GitHub 数据即刻恢复）。前端：`auth-form.ts` 按 `authMode` 整体替换登录入口（按钮/强制登录面板/坏哈希错误面板三处文案同步），登录对话框复用 `auth-challenge-dialog` 样式类，错误按状态码映射 i18n 不回显后端原文；`server-list.ts` 对本地管理员 `avatar_url` 为 null 渲染首字母回退块，勿直接 `img.src = null`。
+39. **未绑定时的单管理员密码登录（与 GitHub OAuth 互斥，密码优先）** - 没有管理员 GitHub 映射时，认证模式由环境变量在部署时决定，运行时单一激活：`ADMIN_PASSWORD_HASH` 非空即密码模式（优先级最高，GitHub 配置原地保留但路由 501 禁用，前端入口整体替换为管理员登录）；置空/删除即刻退回 GitHub 模式（GitHub 侧配置与数据零影响）；哈希非空但格式损坏 → fail closed（登录 500、`/api/config` 暴露 `passwordHashInvalid`、前端错误面板），**绝不静默回退**。本地管理员使用哨兵 `github_id = -1`（GitHub ID 恒为正数无碰撞）路由到专属 UserDBDO 实例 `idFromName('-1')`，零数据迁移；首次登录幂等 upsert 唯一用户行，密码模式下 GitHub OAuth 回调被 501 堵死（唯一的建用户入口），单用户排他性由“不存在注册路径”天然保证。会话令牌格式 `-1:<fp8>:<randomHex>`（fp8 = 哈希串 SHA-256 前 8 hex，内嵌密码代际指纹）：换 `ADMIN_PASSWORD_HASH` 即全灭旧会话，`getAuthenticatedUser` 在 Worker 侧校验指纹，无需 DO 清理。**双向模式门**：密码模式拒绝 GitHub 会话/一次性令牌，GitHub/匿名模式拒绝哨兵会话/令牌（`getAuthenticatedUser` + `/api/ssh` token 路径两处，防止模式切换后旧凭据残活）。登录验证采用客户端预拉伸（server relief）：浏览器按 `/api/config` 公开参数（盐/迭代数非机密）在本地跑 PBKDF2（Free 套餐 10ms CPU 上限使服务端高强度 KDF 不可行），Worker 仅做一次 SHA-256 + 恒时比对（`timingSafeEqualBytes` 手写恒时比较，勿改回非常时比较），原始密码永不离开浏览器；哈希生成入口（模式感知）：仅匿名模式（未配置任何登录方式）显示认证页脚「管理员密码登录设置」链接——GitHub 模式（含 `REQUIRE_AUTH` 强制面板）一律隐藏，既有用户升级后界面零变化；`#password-setup` URL 路由全模式可用（`main.ts` init 消费后从地址栏清除，README 引导 GitHub 实例切换与密码轮换）；坏哈希面板保留「重新生成」链接。生成器（`admin-hash-generator.ts`）供 Dashboard-only 部署用户在浏览器内用自定义密码生成，密码同样不出浏览器；另配 `scripts/hash-password.mjs`（本地 CLI）；生成器（`buildAdminPasswordHash`）、登录预拉伸（`stretchAdminPassword`）、服务端 `parseAdminPasswordHash` 与脚本四方口径必须一致（`tests/worker/password-auth.test.ts` 守护，格式 `pbkdf2$sha256$<iterations>$<salt-b64url>$<verifier-b64url>`）。防爆破三道防线：同源 Origin 校验（防跨站登录 CSRF）→ Turnstile（已配置时必验）→ 哨兵 DO 持久化登录节流（5 次连败后指数退避 60s×2^n 封顶 15 分钟，跨 isolate 权威；Worker 恒时比对后的布尔结果通过同一次 DO `attempt` 请求检查锁定并记账，中间不含异步等待，锁定期间即使密码正确也不重置；连败超 15 分钟衰减重置；公网部署建议开启 Turnstile，否则攻击者可持频造成持续锁定骚扰）。密码模式**不改变匿名 SSH 行为**，需强制登录请配合 `REQUIRE_AUTH=true`。模式切换为平行数据宇宙：密码模式期间新建数据留在哨兵 DO，切回 GitHub 不合并（旧 GitHub 数据即刻恢复）。前端：`auth-form.ts` 按 `authMode` 整体替换登录入口（按钮/强制登录面板/坏哈希错误面板三处文案同步），登录对话框复用 `auth-challenge-dialog` 样式类，错误按状态码映射 i18n 不回显后端原文；`server-list.ts` 对本地管理员 `avatar_url` 为 null 渲染首字母回退块，勿直接 `img.src = null`。
+
+    **管理员 GitHub 绑定与换绑（#228）**：用户可跳过绑定；配置现有 OAuth App 后在管理员用户空间重验密码并完成一次性 GitHub OAuth，再同源明确确认。复用 `/api/auth/callback`（`bind.` 独立目的），HTTPS 同部署 Origin、Host-only cookie、5 分钟有界单槽、服务端仅保存状态摘要，绑定浏览器会话、密码哈希和映射代际。OAuth 结果只作为候选，不直接登录、不修改映射；禁止未授权直接指定 GitHub ID、禁止当前相同账号换绑、保留白名单且不与 Access 混用。首次确认在 `-1` UserDB 内同一 SQLite 事务退休本地账户、删除其站内行及本地加密密钥并写映射；不触及 GitHub 库的既有业务数据，不承诺跨 DO 物理清除独立审计留存或强制踢出已建立终端。换绑 CAS 只更新明确授权的新 GitHub 数据库路由和随机代际，不清除旧/新 GitHub 数据。绑定后正数 GitHub ID 为唯一浏览器管理员，密码登录不依赖上游；关闭密码不解绑，重新启用用新盐哈希。OAuth 与密码会话标记来源及映射代际，待用 SSH 票据还绑定发起会话；RDP/手机未完成绑定与待用能力带当前映射边界，并保留已注册设备的独立身份。MCP、RDP、移动设备等沿用账户 GitHub 数据与授权，不以 `hybrid` 新身份重建；旧账号停止在当前单管理员入口被接受。部署级映射不读跨请求缓存，权威失败关闭，不重建 `-1` 或回退匿名。
 
 40. **Responses Agent：个人运维助手，不是审计平台** - 使用标准 `/responses` 与 `store:false`，本地维护普通对话和原生工具调用；不依赖服务商响应链或 `/responses/compact`。保留标准 reasoning 续接字段与 assistant phase，但不展示或写入长期记忆；真实 item ID/call_id 不伪造，工具调用只在完整完成且参数有效后执行。停止/替换任务先清理旧 exec，历史编辑不撤销远端操作。任务上限固定为 175 步，不再根据进度评分反复扩展。
 
@@ -465,7 +495,11 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 
     **协议与诊断**：仅对明确不支持的可选参数有界兼容，不移除 `store:false`、工具或凭据边界；保留 HTTP 瞬时重试和完整完成语义。Base URL 绑定及同源校验不变。普通错误仅简短本地化展示，详细白名单诊断仍只在 `DEBUG_MODE=true` 时输出网页终端，不输出原始服务商错误。详见 `docs/agent-context-memory.md`。
 
+    **服务商预设**：在同一个 Responses 客户端发包前追加必要请求头，按规范化后的 HTTPS 来源及限定路径匹配，不猜测服务商、不改写 URL、不跟随重定向。OpenCode Go 仅匹配精确来源 `https://opencode.ai` 下 `/inference/go/v<版本号>` 或 `/inference/go/openai/v<版本号>`，版本号为无前导零的正整数；路径匹配只决定请求头，不代表上游支持 Responses；使用 CloudSSH 自身 User-Agent 和随机 `x-opencode-session`。主对话跨轮、工具续接和重试保持标识，重置轮换；摘要和后台记忆每次逻辑请求另用随机 ID，HTTP 重试复用，均不持久化。默认请求、凭据绑定、DNS 校验、提示词和工具策略不变；不提供任意请求头配置或客户端身份仿冒。
+
 41. **SFTP 上传续传、下载上限、校验与目录删除** - 下载保持 500MiB 上限，stat 为 0/未知时也必须按实际读取字节检查；恰好到达上限时最多探测额外 1 字节区分 EOF 与超限，超限报错并关闭句柄，不发送额外数据。前端下载结束/失败/取消统一释放分片和文件名，不能在队列空闲时保留大文件内存。上传按远端已写入大小续传，失败或取消时保留部分文件；浏览器通过 `sha256-stream.ts` 流式计算完整文件（含续传前缀）哈希，不得恢复整文件内存读取。上传完成后在远端校验工具可用时比对 SHA-256，不可用时不因校验本身阻止成功。直连/隧道窗口与 ACK 必须使用共享策略（见 #38），4 秒 ACK 等待恢复仍受最大窗口限制，不得无限放开。非空目录删除先尝试 `rmdir`，通用 `Failure` 才触发递归遍历；它不是 `ENOTEMPTY` 的确切证明，权限等失败仍应报告。目录句柄必须关闭，跳过 `.` / `..`，拒绝带路径分隔符/NUL 的子条目，符号链接按文件删除而非递归进入。`SFTPDeleteBudget` 整棵树共享上限：50,000 条目、16MiB 累计条目估算内存、100,000 次请求（含预留 CLOSE）、深度 64、5 分钟；每目录最多 10,000 条目与 8MiB 估算内存，READDIR 最多 1024 次、连续 3 次空批次即失败。截断/预算耗尽必须明确报错，不对截断目录做部分删除；此前已完成的兄弟目录/文件删除不会回滚。deadline 传入 OPENDIR/READDIR/REMOVE/RMDIR 请求等待，超时后最多额外 5s 做一次句柄清理；清理失败仍不能保证远端句柄成功释放。UI 列表保留 2000 条上限，计数恰好到上限时再读 EOF 区分完整与截断。
+
+    **SFTP 混合拖放上传（#229）**：文件行仅在 Shift 左键按下时拦截浏览器原生选区，仍由既有 click 委托做范围选择；不全局禁用文本选择。工具栏仍只选文件；拖放同步捕获文件系统条目，不把 `FileList` 的目录占位当普通文件。仅接受已加载的目标目录；批次绑定拖放时的目录与连接代际。预扫描最多 2,000 项、32 层、1MiB 累计 UTF-8 路径、单路径 4096 字节和 20s；先扫描完整计划再写入，保留空目录。不支持读取条目的浏览器仍可用文件选择器。目录按父级先行串行准备，Worker 用 LSTAT 仅合并普通目录，同名文件/软链接导致当前分支跳过；不能对抗并发远端路径替换。目录及取消回应绑定请求 ID，目录超时停止剩余批次，文件取消等到排在 OPEN/END 后的确认，未确认清理则重置 SFTP。按原上传策略处理文件冲突、续传与校验，不自动覆盖；取消或断线不回滚已完成操作或部分文件。
 
     **SFTP 软链接导航（#186）**：双击、右键打开与编辑入口仅对所打开的软链接按需 `STAT`（跟随链接），目录进入、文件按目标大小沿用编辑/串行下载；不为整份目录列表逐项查询。`SFTPLinkResolver` 最多保留一个 15s 在途请求，使用随机 `requestId` 与原路径绑定，Worker 成功及错误响应均回传有界 ID；带 ID 的迟到响应不得交给编辑器的无 ID 冲突检查。导航、面板隐藏/销毁和连接切换/关闭均取消待决打开。绝对路径直接 `OPENDIR` 并原样返回，保留 `/root/to_dir` 等逻辑路径及返回上级语义；仅初始主目录/相对路径使用 `REALPATH`。目标类型只用于打开，不得改写目录条目的 `type/isDir/isLink`，删除目录链接始终发送 `sftp_delete` 删除链接本身，绝不能据目标类型触发递归删除。
 
@@ -477,7 +511,7 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 
 44. **可选版本更新提示** - 运行版本从根 `package.json` 构建时导入（根/前端版本保持同步），与官方 `main/package.json` 的稳定 SemVer 数值比较，不按字符串或提交数比较，不依赖 GitHub Releases/Tags，也不提示降级或预发布版本。`GET /api/version` 只向固定官方 raw GitHub URL 请求公开版本元数据（不转发用户头部/凭据；必须使用 Workers 支持的 `redirect: 'manual'` 并拒绝 3xx，不得使用会在 Workers 中直接抛错的 `'error'` 模式），读取上限 16KiB、4s 超时，Worker isolate 去重/缓存并使用 Cloudflare fetch 缓存；成功缓存 6h、失败退避 15min，失败只返回 null。前端非阻塞同源读取，5s 超时，localStorage/内存缓存与跨标签页忽略同步；可见页面按缓存到期检查，隐藏/离线不检查，恢复可见/在线时重试。连接页在“连接参数”标题后展示紧凑版本徽标及可忽略的小提示，不再单独占用底部空间；标题区支持三语与窄屏自然换行，不能挤压语言切换或溢出卡片。用户空间/桌面终端仍使用页脚，移动终端放进“更多”菜单，分享认领页不检查；忽略仅针对该新版，下一个新版可再次提示。不弹窗、不自动更新/刷新/跳转、不影响 SSH/SFTP/Agent；更新日志链接为固定官方地址，三语文案随语言切换。
 
-45. **Cloudflare Zero Trust Access 认证模式** - 可通过 Worker Access 面板或 hostname-based Self-hosted 应用配置，须确保实际生效策略保护本站页面、API 和 WebSocket，并保护/关闭其他公开入口。面板入口不能等同于实际策略类型；官方 Worker-level WebSocket 限制与域名/路径优先级须结合具体部署核查，不得断言所有面板配置均不可用，也不要求迁移已验证可用的实例。Worker 入口将原生 Access 准入与浏览器邮箱身份分离：仅当前调用的可信 `ctx.access` 及非空有界 `aud` 可标记准入；`CF_ACCESS` 或任何请求头都不能生成该标记。浏览器路径通过 `ctx.access.getIdentity()` 读取邮箱（4s 有界等待），以 Request 弱映射传递给认证逻辑，不信任原始邮箱/JWT 头；Access 上下文无邮箱或查询失败仍维持 Access 模式并拒绝网页登录，不降级 GitHub。仅精确 `/mcp` 跳过用户资料查询，机器调用仍必须同时满足原生 Access 准入与个人 MCP Token 数据库校验，不能因 Service Token 不提供用户资料而拒绝，也不能把机器准入用于网页登录/管理接口/CA 签发。`CF_ACCESS=true` 只是强制模式门，不能代替边缘策略。路由键保持 `cf-` 加邮箱 SHA-256 前 128 位（35 字符），`github_id=-2` 仅为库内哨兵；不同邮箱不能改写同一库身份。模式优先级：密码 > Access > GitHub/匿名。GitHub OAuth 在 Access/密码模式均禁用；一次性令牌须符合当前模式，并在消费前核对登录者的完整路由键。分享配置从库内所有者邮箱推导路由，无需接收者提供。前端显示邮箱及首字母头像，退出转 `/cdn-cgi/access/logout`。Worker/UserDB 意外异常仅返回通用 JSON 500，不回显或记录异常原文。
+45. **Cloudflare Zero Trust Access 认证模式** - 可通过 Worker Access 面板或 hostname-based Self-hosted 应用配置，须确保实际生效策略保护本站页面、API 和 WebSocket，并保护/关闭其他公开入口。面板入口不能等同于实际策略类型；官方 Worker-level WebSocket 限制与域名/路径优先级须结合具体部署核查，不得断言所有面板配置均不可用，也不要求迁移已验证可用的实例。Worker 入口将原生 Access 准入与浏览器邮箱身份分离：仅当前调用的可信 `ctx.access` 及非空有界 `aud` 可标记准入；`CF_ACCESS` 或任何请求头都不能生成该标记。浏览器路径通过 `ctx.access.getIdentity()` 读取邮箱（4s 有界等待），以 Request 弱映射传递给认证逻辑，不信任原始邮箱/JWT 头；Access 上下文无邮箱或查询失败仍维持 Access 模式并拒绝网页登录，不降级 GitHub。仅精确 `/mcp` 和 RDP 连接器的四条机器路由跳过用户资料查询；MCP 仍必须同时满足原生 Access 准入与个人 MCP Token 数据库校验，RDP 则使用独立设备权威与证明，不能因 Service Token 不提供用户资料而拒绝，也不能把机器准入用于网页登录/管理接口/CA 签发。`CF_ACCESS=true` 只是强制模式门，不能代替边缘策略。路由键保持 `cf-` 加邮箱 SHA-256 前 128 位（35 字符），`github_id=-2` 仅为库内哨兵；不同邮箱不能改写同一库身份。模式优先级：密码 > Access > GitHub/匿名。GitHub OAuth 在 Access/密码模式均禁用；一次性令牌须符合当前模式，并在消费前核对登录者的完整路由键。分享配置从库内所有者邮箱推导路由，无需接收者提供。前端显示邮箱及首字母头像，退出转 `/cdn-cgi/access/logout`。Worker/UserDB 意外异常仅返回通用 JSON 500，不回显或记录异常原文。
 
 46. **OpenSSH 用户证书认证与 Cloudflare 原生 SSH CA** - 支持出示 `*-cert-v01@openssh.com` OpenSSH 用户证书（Ed25519、ECDSA P-256/384/521 与 RSA-SHA2-256/512）完成 SSH 用户认证（RFC 4252 §7 与 PROTOCOL.certkeys）。证书必须为用户类型（`type = 1`），在有效时间范围内，且公钥必须与提供的私钥严格匹配。提供两级体验：① 协议层兼容：在私钥框中可同时附带用户证书（单行文本），或在 API 中分别传递，支持外部已签发证书（如 step-ca、Vault 或手动 CA）；② Cloudflare 原生 SSH CA 自动化：前端本地使用 WebCrypto 瞬时生成 ECDSA P-256 临时公私钥，经同源代理 `/api/cf-ssh-ca/sign` 调用 Cloudflare 官方 `/cdn-cgi/access/cert_sign` 获取短期证书（在 `cf_access` 模式下自动携带已认证的 Access JWT；公网受信任 HTTPS 证书，无私有自签 Root CA 拦截风险），私钥用完即在浏览器内存销毁、不落盘、不持久化；已保存服务器配置支持设置 `cf_ssh_ca_team`，发起连接时自动签发并通过 `ephemeralCredential` 传递，实现零静态密钥维护的 Zero Trust 单点登录。客户端不因登录名不在证书 principals 中而提前拒绝：空 principals 表示任意用户，非空时 sshd 仍可用 AuthorizedPrincipalsFile/Command 映射到不同 Unix 用户（Cloudflare 简单配置的 principal 通常是邮箱前缀）。配置了 `cf_ssh_ca_team` 的服务器不能出现在跳板链的任一跳，也不能在仍被其他服务器引用为跳板时改成该模式；此类服务器同样不能创建一次性分享。连接表单与服务器编辑里的 Cloudflare CA 入口仅在 `authMode === 'cf_access'` 时显示；GitHub、密码和匿名模式默认隐藏。入口隐藏时，编辑已有 CA 服务器且未改认证方式，不得把已存 `cf_ssh_ca_team` 清空。签发代理在后端也要求 Access 模式和已验证邮箱，不能只依赖前端隐藏；连接表单在签发期间禁止重复提交，并在模式代际、主机、端口、用户名或团队变化后丢弃迟到证书。
 
@@ -485,24 +519,44 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 
 48. **首屏初始化与强制登录防闪烁（#192）** - 初始 HTML 使用 `#app[hidden][inert][aria-hidden]` 隔离未决页面，独立 `#app-loading` 展示主题自适应、三语和减少动态友好的加载状态；不能先展示匿名连接表单再替换为登录面板。`app-bootstrap.ts` 同时读取 `/api/config` 与 `/api/auth/me`（同源、no-store），共享 10s deadline 覆盖响应正文，任一失败取消另一请求；仅身份接口 401 表示未登录，网络/HTTP/JSON/必要字段异常均停留错误页并允许手动单次重试，不降级匿名、不缓存认证策略。`ConnectionForm` 直接接收已确认配置，只渲染最终模式，强制登录/坏哈希面板不创建 SSH 凭据输入或读取本地连接历史。分享认领和独立终端路由仍绕过这两次读取并显式解除加载态；`#password-setup` 不受配置失败阻断。`app-bootstrap.test.ts` 与 Chromium/WebKit 的 `e2e/app-bootstrap.spec.ts` 覆盖脚本加载前、慢响应/刷新、已登录、失败/超时/迟到响应、重试、三语和动态偏好。
 
-49. **账户唯一 MCP 配置（#194）** - 每登录账户只生成一次长期令牌，无名称/天数/多Token/撤销/轮换入口。`mcp_configs.user_id` 主键确保唯一，并发生成幂等；旧摘要令牌无法恢复，新验证器不接受，首次生成提示更新客户端并清理账户旧记录。个人令牌与 Access Service Token 沿用账户 AES-GCM 加密回读，根密钥仍在同一 DB（不是独立 KMS）；用户已同意保存完整配置，不再沿用早期“Access不上传/只存摘要”语义。GET `/api/mcp/config` 只返回元数据、不改变绑定；POST首次生成、PUT逐服务器grants，POST `/api/mcp/config/credentials` 仅已登录所有者明确复制/查看时解密，旧多Token和DELETE接口移除。不写浏览器存储/日志；关闭/换号/模式变化清理明文及迟到响应。仅cf_access展示精简的Service Token/Service Auth引导，已保存时折叠；确认勾选不是边缘验证，不能用Bypass，本站与SSH隧道凭据有别。MCP 验证可信原生 Access 准入，不依赖 getIdentity 返回用户资料，仍校验个人令牌/模式/账户与逐服务器权限；无原生上下文或非法 aud 必须拒绝。DEBUG_MODE=true 时仅记录 mcp.auth.denied 的固定原因码（上下文缺失/令牌格式/模式/凭据拒绝/后端查询失败），每 isolate 每60秒最多20条，不包含请求头、令牌、身份、异常正文；对外仍返回统一401，不用诊断放宽认证。read/write/exec/context逐服务器校验，工具列表并集不是全局权限；权限更新后尽力关闭旧执行池，握手后/派发前再检查，旧清理不得删除替代的新连接。令牌在授权修改/凭据变更后保持不变，认证模式/完整路由/allowlist仍校验；密码换代先拒绝旧绑定，所有者显式POST复制/保存可恢复同一令牌，GET不得恢复。每配置120请求/分钟、最多100服务器，两条短连接、每服务器一次操作、60s空闲、命令≤60s/整次≤90s。保留严格TOFU、SSRF、16KiB隧道载体分帧、非PTYexec/独立SFTP与所有输出预算；交互认证/浏览器CA不可无人值守，未知结果不重放，取消不保证回滚或杀尽子进程。SFTP文本≤64KiB、目录≤200条/约64KiB/32批；临时文件必须在OPEN时原子指定0600，不能靠后续chmod关闭初始暴露窗口，保留EXCL与已有普通文件权限恢复；INIT写入与版本等待须同时接住失败，清理不得产生未处理Promise拒绝。覆盖哈希+原子rename，非事务锁，不保证inode元数据。终端上下文仅显式共享且逐服务器授权，30min/断线失效，不输入、不刷新空闲。设置名为「外部AI助手MCP设置」，上下文区为「共享当前终端上下文」，活动区为「MCP操作日志」，三语同步。Agent/MCP 实际共用 assistant-ui.css 的表面、48px标题栏、标题/图标、输入、主色操作和页脚，不能只调主题色。通用图标按钮固定尺寸必须排除带文字的Agent返回按钮，移动端操作组不收缩、标题可截断；≤380px仅隐藏返回文字，保留箭头和完整aria-label，不缩小触摸目标或改动关闭语义。服务器权限首次配置展开、已配置默认折叠；仅展开时挂载桌面权限表或移动逐行披露。搜索/筛选、折叠和断点切换仅影响展示，筛选基于已保存权限（编辑中不移走当前行），提交完整草稿而非可见行，不提供批量授权。已有配置无修改时保存禁用，按服务器/权限集合语义判断并显示变更台数，恢复原值/保存成功重建基线；复制/失败/忙碌状态不能误启用，Access仅填入替换凭据才构成改动，首次生成仍可用。窗口使用主题变量和统一液态材质，近期操作整体默认折叠，展开后是最多100条小字号等宽单行日志（时间范围/服务器/状态/工具），无逐条折叠，列表可滚动，仅展开且可见时刷新；活动≤100条/约24h，Alarm与记忆共用最早唤醒，不存命令/输出，不作永久审计。固定SVG图标保留三语无障碍及思考状态恢复。详见 `docs/mcp.md`；设置表幂等创建，沿用v3 DO绑定，不新增migration、不删除已有Worker。
+49. **账户唯一 MCP 配置（#194）** - 每登录账户只生成一份配置，同一时刻仅一把长期有效的个人密钥；允许显式轮换，无名称/天数/多 Token/单独撤销入口。`mcp_configs.user_id` 主键确保唯一，并发生成幂等；旧摘要令牌无法恢复，新验证器不接受，首次生成提示更新客户端并清理账户旧记录。个人令牌与 Access Service Token 沿用账户 AES-GCM 加密回读，根密钥仍在同一 DB（不是独立 KMS）；用户已同意保存完整配置，不再沿用早期“Access不上传/只存摘要”语义。GET `/api/mcp/config` 只返回元数据、不改变绑定；POST首次生成、PUT逐服务器grants，POST `/api/mcp/config/credentials` 仅已登录所有者明确复制时解密，不展示明文预览，旧多 Token 和 DELETE 接口移除。不写浏览器存储/日志；关闭/换号/模式变化清理明文及迟到响应。仅cf_access展示精简的Service Token/Service Auth引导，已保存时折叠；确认勾选不是边缘验证，不能用Bypass，本站与SSH隧道凭据有别。MCP 验证可信原生 Access 准入，不依赖 getIdentity 返回用户资料，仍校验个人令牌/模式/账户与逐服务器权限；无原生上下文或非法 aud 必须拒绝。DEBUG_MODE=true 时仅记录 mcp.auth.denied 的固定原因码（上下文缺失/令牌格式/模式/凭据拒绝/后端查询失败），每 isolate 每60秒最多20条，不包含请求头、令牌、身份、异常正文；对外仍返回统一401，不用诊断放宽认证。read/write/exec/context逐服务器校验，工具列表并集不是全局权限；权限更新后尽力关闭旧执行池，握手后/派发前再检查，旧清理不得删除替代的新连接。令牌在授权修改/凭据变更后保持不变，认证模式/完整路由/allowlist仍校验；密码换代先拒绝旧绑定，所有者显式POST复制/保存可恢复同一令牌，GET不得恢复。每配置120请求/分钟、最多100服务器，两条短连接、每服务器一次操作、60s空闲、命令≤60s/整次≤90s。保留严格TOFU、SSRF、16KiB隧道载体分帧、非PTYexec/独立SFTP与所有输出预算；交互认证/浏览器CA不可无人值守，未知结果不重放，取消不保证回滚或杀尽子进程。SFTP文本≤64KiB、目录≤200条/约64KiB/32批；临时文件必须在OPEN时原子指定0600，不能靠后续chmod关闭初始暴露窗口，保留EXCL与已有普通文件权限恢复；INIT写入与版本等待须同时接住失败，清理不得产生未处理Promise拒绝。覆盖哈希+原子rename，非事务锁，不保证inode元数据。终端上下文仅显式共享且逐服务器授权，30min/断线失效，不输入、不刷新空闲。设置名为「外部AI助手MCP设置」，上下文区为「共享当前终端上下文」，活动区为「MCP操作日志」，三语同步。Agent/MCP 实际共用 assistant-ui.css 的表面、48px标题栏、标题/图标、输入、主色操作和页脚，不能只调主题色。通用图标按钮固定尺寸必须排除带文字的Agent返回按钮，移动端操作组不收缩、标题可截断；≤380px仅隐藏返回文字，保留箭头和完整aria-label，不缩小触摸目标或改动关闭语义。服务器权限首次配置展开、已配置默认折叠；仅展开时挂载桌面权限表或移动逐行披露。搜索/筛选、折叠和断点切换仅影响展示，筛选基于已保存权限（编辑中不移走当前行），提交完整草稿而非可见行，不提供批量授权。已有配置无修改时保存禁用，按服务器/权限集合语义判断并显示变更台数，恢复原值/保存成功重建基线；复制/失败/忙碌状态不能误启用，Access仅填入替换凭据才构成改动，首次生成仍可用。窗口使用主题变量和统一液态材质，近期操作整体默认折叠，展开后按本地日期展示小字号等宽单行日志；列表可滚动，仅展开且可见时刷新。浏览器只合并同日/同服务器/同工具的相邻成功 exec、读取及列目录（结束至下次开始≤60s，不跨筛掉的记录），显示次数/最慢单次耗时；写入及异常逐条，支持按服务器、只看异常、切换未合并的逐条时间。单服务器名称只在日期标题显示；筛选栏空间不足时换行排列控件，「服务器」标签保持完整单行。活动≤100条/约24h，Alarm与记忆共用最早唤醒，不存命令/输出，不作永久审计。固定SVG图标保留三语无障碍及思考状态恢复。详见 `docs/mcp.md`；设置表幂等创建，沿用v3 DO绑定，不新增migration、不删除已有Worker。
+
+    **个人密钥轮换**：仅所有者的严格同源已登录 `POST /api/mcp/config/rotate`，不得用 MCP Bearer 或纯 Access 机器身份调用。单条 SQLite 条件更新同时替换当前代际 `id`、摘要与密文，绑定当前认证代际；重复旧 `expectedId` 或并发密文修改返回 409。权限保存和异步凭据导出不得写回或泄露已轮换的旧代际。新 `/mcp` 请求立即拒绝旧 Key，不等待尽力清理；只关闭由旧 `id` 定名的 MCP 执行池，保留授权、Access 凭据、请求预算与活动记录，不承诺回滚在途操作。轮换只回无密钥的代际元数据，不自动复制、不重置权限草稿；结果丢失后只读取元数据，不自动重发。
 
     **删除保存服务器**：必须先核对归属、跳板引用与未结束分享，同一 SQLite 事务删除服务器、记忆/待提炼任务、MCP grants 与近期活动。保留账户长期令牌、Access 凭据、其他服务器、主机指纹和已结束分享审计。旧库冷启动清理悬空授权/活动；迟到的操作记录不能重新插入，连接配置异步解密后须复核链上归属。仅作废相关一次性连接票据、尽力关对应 MCP 执行连接，不打断其他服务器或承诺回滚远程操作。前端只按明确成功确认通知同账户设置窗口，删除不影响其他草稿勾选，迟到列表/保存响应不得复活已删除行。
 
+    **MCP exec 诊断**：非 PTY `exec` 区分 SSH 通道打开拒绝/超时、远端拒绝执行请求、执行超时、连接中断和无退出状态。仅有明确证据时返回 `not_executed`；请求可能已送达则保留 `unknown`，不自动重试或回滚。已知非零退出仍返回原退出码，并在近期活动中与未执行、结果未知区分。`mcp_activity.failure_reason` 为可空、幂等补列，只读写白名单原因；界面三语显示，不保存命令、参数、路径或输出，不延长保留期。保持原有授权和连接池策略。
+
 50. **移动端精细操作（#195）** - 选择模式由明确「选择」入口开启，以 xterm 公开选区/缓冲 API 为权威，44px 端点命中区须保留抓取偏移、短选区重叠时按可见端点距离判定；宽字符按 cell width 对齐，不按 JS 字符串长度推算列数。边缘滚动仅普通缓冲区本地历史、最多约18行/秒，松手/取消/resize/关闭/连接切换停止，不发送远端滚轮或方向键，不复制第二份历史。仅选择模式捕获原生菜单，普通状态与手动粘贴保留系统菜单；操作栏复制失败保留选区，AI 附加仍受原权限与显式发送约束。字号为本机 `cloudssh_terminal_font_size`（12–18px或自动12/13/14px），不混入主题或账户配置；字号/列重排清除选区并提示，高度变化只在原行仍匹配时恢复选区。手动粘贴单次≤65,536字符，明确拒绝超限、不静默截断，Enter只换行；文本不持久化，绑定发起WebSocket，切标签/离开终端/断线/重连/销毁均销毁，迟到读取不得发送到新会话，成功仍经 xterm/trzsz/Shell-ready 管线。SFTP 多选复用原选择模型、通用打开复用 `openEntry`（含软链接与串行下载），不在多选中双击打开。「打开／多选」须与右侧独立横向滚动区并排隔离，不能以 sticky 叠放遮盖滚动文字；保留工具按钮不压缩/单行与44px触摸目标。用户主动中断传输经 `runAfterTransferConfirmation`，在批准后复核队列代际与标签/身份；`hide`/`dispose`仍同步强制清理，不能把确认塞入断线与账号切换路径。移动标签菜单复用原操作与独立连接令牌；新spec及既有移动终端/用户空间/剪贴板纳入WebKit，但自动化不替代真机原生菜单/IME/触感验收。详见 `docs/mobile-ux.md`。
 
-    **移动阅读空间与材质**：沿用≤767px或粗指针且≤1180px断点，隐藏Agent四个`data-prompt-key`普通建议及空容器占位，但保留`agent-resume-task-chip`恢复入口，桌面不隐藏。终端更多菜单MCP入口紧邻Agent之后，所有直接子项禁止flex压缩，由整菜单纵向滚动，不能让主题选择或字号行溢出重叠；原匿名/分享权限不变。内置`data-theme="liquid-glass"`只在该移动断点通过body继承覆盖阅读表面变量，并对共用弹窗、菜单和抽屉使用实底；保留页背景、圆角、边缘和阴影，不改根内联调色板、桌面或自定义主题。`mobile-glass.spec.ts`核查15类表面、主题/断点切换、真实场景截图与菜单正文不透出终端文字，不能只靠加大模糊掩盖叠字。
+    **移动阅读空间与材质**：沿用≤767px或粗指针且≤1180px断点，隐藏Agent四个`data-prompt-key`普通建议及空容器占位，但保留`agent-resume-task-chip`恢复入口，桌面不隐藏。终端更多菜单MCP入口紧邻Agent之后，所有直接子项禁止flex压缩，由整菜单纵向滚动，不能让主题选择或字号行溢出重叠；原匿名/分享权限不变。内置`data-theme="liquid-glass"`只在该移动断点通过body继承覆盖阅读表面变量，并对共用弹窗、菜单和抽屉使用实底；保留页背景、圆角、边缘和阴影，不改根内联调色板、桌面或自定义主题。`mobile-glass.spec.ts`核查16类表面、主题/断点切换、真实场景截图与菜单正文不透出终端文字，不能只靠加大模糊掩盖叠字。
+
+51. **站内弹窗** - 使用 `frontend/src/app-modal.css` 的共用面板、标题、关闭操作及遮罩。新弹窗优先原生 `dialog.app-modal`，使用 `modal-ui.ts` 创建三语标题与关闭按钮，不私设背景、边框、圆角或赛博朋克顶线；宽度、滚动与焦点由业务决定。移动 Liquid Glass 实底、桌面玻璃材质与自定义主题令牌保留。RDP 证书窗复用同一份样式，保持独立同源帧与原证书确认边界。全屏工作区、抽屉和行内确认不套普通弹窗。详见 `docs/ui-modals.md`。编辑已有设置时按实际提交语义对比打开时的基线：未修改或恢复原值时禁用保存，忽略隐藏字段和仅影响展示的操作；采用「留空保留」的凭据只在明确替换或清空时计入改动。不把密码/令牌明文放入比较快照，不阻断新建或独立操作。
 
 ## #201 站内 RDP（内置，仅登录用户可用）
 
-- 入口、生命周期与验收见 `docs/rdp.md`。Wrangler 的 `rdp-entry.ts` 重导出原 DO，显式导入有界 Data/Text 模块；不添加 `[assets]`，不削弱原生 `ctx.access`。旧 P0 路由返回 404，CI 不读取临时目标或启动 Docker；FreeRDP 由维护者显式重建后随代码提交，普通 SSH 页面不下载 WASM。随包提供客户端资源时，HTTPS 站点公开 RDP 能力，不再读取部署开关；RDP 路由仍须验证登录。
-- `rdp_profiles` 独立、每账户授权、只接公网 IPv4 + 可配置 TCP 端口（默认 3389，`src/tcp-port-policy.ts` 的受限端口与 SSH/MCP 共用）或已配置 Tunnel 主机名（域名不拼端口）；Access Service Token 加密且换域不继承。票据仅通过已认证同源 WebSocket 首帧提交，单用、绑定浏览器和修订。不要把 HTTP/WS 控制、密码或目标路由混入 Windows 字节流；新建或编辑时须有完整 Windows 登录，用户名默认 Administrator、域可选，密码按账户 AES-GCM 加密到 rdp_profile_options，与 SSH 一样不是独立 KMS。卡片列表只返回所属账户的展示用户名（不含域、密码或令牌），新写入独立加密显示名，旧记录首次读取按归属/修订回填密文；普通详情 GET 和 relay claim 不下发 Windows 登录明文。同源 POST login-identity 仅回填用户名/域，绝不回传密码。保持同目标/身份时编辑可留空保留密码，修改用户名/域/线路/主机/直连端口则须提交完整新凭据。旧缺凭据行仍列出但不可出票；点「补全配置」先编辑，不在桌面上提供输入或连接按钮。删除设备一并销毁保存的登录信息。仅卡片发起的同源 connect POST 显式带匹配修订才随 no-store 票据响应交付本浏览器。保持 NLA。WASM 在 TLS 握手后、CredSSP 前读取实际 Windows 叶证书 DER SHA-256；保存指纹时严格比对，不匹配直接关闭并显示新旧指纹。未保存时必须用户确认，由 `PUT /api/rdp/profiles/:id/trust` 带账号、档案修订和有效租约原子写入，成功前不得进入 NLA。TOFU 首连仍须用户独立核对；确认过期/关闭或写失败必须拒绝。不允许 CRUD 覆盖指纹，同线路、同主机、同端口编辑保留，换线路、主机或直连端口才重置。清理须有界，确认代表 WASM 已消费而不是已绘制。
-- Linux / Windows Server 平分既有「添加服务器」弹窗顶部的可用宽度，默认 Linux；隐藏字段禁用，不参与另一类型的提交。共用服务器卡片网格，不另挂新增入口；仅新增可切换，编辑不转换协议。`rdp_profiles` 不挂接 SSH、SFTP、MCP、Agent、分享或跳板。更新/删除撤销旧票据和租约，定期复核但不承诺强制注销 Windows。Windows 标签复用 SSH 规范化；卡片共用 SSH 主机行与复制：直连显示掩码 IP 和实际端口，复制完整 IP（不含端口），隧道仅显示/复制域名。卡片展示用户名与最近连接，按用户名可搜索。所有卡片先一起排序再分页；SSH SQLite UTC 时间与 RDP Unix 毫秒使用同一时间轴。仅桌面首帧触发一次已协商的 desktop_ready，Worker 按有效租约、归属和修订记服务端时间，不记出票、传输握手、认证失败或取消，不更新设备修订/编辑时间；换目标重置，旧设备不虚构历史。`/rdp/:id` 是隔离的同标签 CloudSSH 主壳，`/rdp/:id/client` 仅允许同源嵌入，沿用主题；不全站加 COEP：仅有客户端资源、HTTPS 首页（可带 lang）并核实当前登录时下发 COOP/COEP，保留原用户空间文档以直接打开/返回；登录、登出、OAuth/Turnstile 与特殊查询入口不使用隔离。含普通/账户变体的首页使用私有重验证、区分 ETag，不能用日期跨变体 304。云端凭据不能因加载书签、前进/返回或刷新而自动取回。初始分辨率取实际可用区域；只有收到 DISP 能力才动态协商，隔离顶层 /rdp/:id 已由 Worker 校验身份及归属，直接启动工作区，不再渲染首页加载卡或重复初始化配置/列表；仍须消费一次性打开意图，刷新、书签与历史恢复不重新出票，同文档返回时先关闭 socket、销毁运行帧，再通过 no-store 的 /api/auth/me 在有界时间内核实 id、完整账户 username 与 github_id；核验期间用模态层阻止访问旧列表，失败或换号进入正常初始化。同账户保留搜索、分页、SSH 标签与原列表，不重读首页配置。单行工具栏含延迟（保留中继/RDP 两个来源）与「全屏 / 返回」，首帧就绪说明不单占行，保持错误/证书提示可见。全屏只作用于父层容器，运行帧不获 fullscreen 权限；切换与系统 Esc 恢复期间固定运行帧 CSS 视口，不借全屏触发 SDL 或远端显示器重配。全屏以运行帧内真实 canvas 的逻辑边界为源，父层沿横纵轴分别缩放至工具栏下的全部可用区域；只去掉页面留白，不裁桌面，屏幕比例不同时允许本地拉伸。不能用覆盖裁剪或更改 iframe 逻辑尺寸来消除底边；退出恢复普通窗口，指针用浏览器原生逆变换映射，不另发输入。普通窗口尺寸稳定后仍按已协商的 DISP 调整。不通过改域/改路由规避安全拦截。连接就绪且页面可见时每 5 秒做一次 ID 匹配的 WS ping/pong，标为中继 RTT，不能刷新闲置或进入 RDP 流；RDP RTT 单独取 FreeRDP 收到的 MS-RDPBCGR Network Characteristics Result 平均 RTT，原生只保留一个样本，无近期数据时为横线，不伪造色值或键鼠到画面的时延。新生产链路需独立双线、Access 与弱网真机验收，不沿用 P0 作为发布结论。
+- Windows 直连发送等待两个独立条件：WASM 已读累计 ACK 留出的 1MiB 硬额度，以及 Pion `BufferedAmount`（含 SCTP 已入队和未确认）在当前拥塞窗口 + 32KiB、最多 1MiB 的软额度内；每片仍 ≤16KiB，TCP 只额外读一片。由缓冲低水位或已读 ACK 唤醒，安装阈值后复查防丢唤醒；等待仍有 25s 上限，取消即释放。同一个有序可靠通道，不丢字节、不调 SCTP 的拥塞/重传算法或设置画质；直连浏览器在已读增量达 64KiB 或 8ms 回累计 ACK，Worker 中继保留 16ms 进度合并。调度与工具栏读数完全分离，界面继续默认单指标、展开详情。`TestLimitedDesktopInteraction` 仅回环限速验证模拟交互，不能当作公网输入到画面的测量。
 
-- RDP 端口（#208）：直连用与 SSH 相同的主机／端口布局；Tunnel 禁用隐藏端口并由 cloudflared 配置。旧设备的 `rdp_profile_options` 幂等补列，默认为 3389；编辑省略端口保留原直连端口，不能静默切回 3389。改端口重置凭据继承、TOFU 和最近连接，撤销旧票据/租约。仅以 UserDB claim 的权威端口出站；旧中继不领取非默认端口租约，WASM 的 loopback 地址只是适配器占位。
+- WebRTC 固定使用 Cloudflare 的 STUN `3478/UDP` 与官方备用 `53/UDP`，没有 TURN；备用端口只帮助获得候选，不替代两端对等 UDP。保留约 14s 浏览器与 23s Worker 协商预算、证书和严格的 RDP 前置回退边界。失败预检只在浏览器 Console 输出一次白名单阶段/原因/ICE 状态/时长和候选类型数量；Windows 仅记录固定原因。不输出 SDP、IP、凭据或票据，不上报日志、不弹选路提示。实机 `checking` 后未出现 `failed` 不能单凭此判断代理。
+- 常驻 WebRTC 直连（[安装与验证](docs/rdp-peer.md)）：删除手动配对码原型；部署端不读 Secret，`RdpAuthorityDO` 自生成 32 字节签名根。新建 Windows 后显式点击「下载并绑定此设备」已经表示授权；同源 POST `connector-setup` 只把当前设备、修订与源绑定的 15 分钟单次 e3 授权放进专用 ZIP，不存明文、不缓存、不改原 EXE 字节。完整解压后安装器只读取自身同目录固定文件。注册锁定一个 Ed25519 密钥，Windows 服务首次签名单次待机挑战成功才自动提交绑定；已绑定设备不得被下载或重试覆盖。同一密钥只允许恢复丢失结果，旧手动授权不得升级成自动绑定，既有 d2 身份与证书保留；设备身份不等于用户登录。账号/设备/源分离，Access 机器路径仍必须可信原生准入。`RdpDevices` 在 UserDBDO 用 SQLite 注册并用 Hibernation WebSocket 维持待机，精确 ping 自动回应，绝不触发连接或发桌面数据。每次同源「打开桌面」重新出票，绑定传输、设备 ID、修订与浏览器，待机只接收一次性邀请，活动会话 12s 认证续租、设备端独立 35s 截止、保留两小时及用户空闲约束。解绑/删设备/换目标立即关闭并作废；仅改名称/登录保留身份但关闭旧会话。信令有界、SDP 不落盘、不接收二进制，桌面数据/ACK 只走有序 WebRTC 或既有中继。三种线路均可在同一账户设备上配置 WebRTC；公网直连和 Tunnel 是各自的备用路线，由已保存配置确定。只有在启动 FreeRDP、发送 RDP 字节之前直连失败才静默回退，不因证书、登录或已建立会话断线改线。桌面首帧后显示所选路径；WebRTC 线路 RTT 与桌面通道探针分列，普通中继不冒充 ICE 延迟。编辑时「WebRTC直连配置」置于连接栏主机输入框下，在「连接器」模式置于同列说明旁；未保存的新目标不签发安装包。安装引导仅显示当前步骤，将时效、绑定范围和测试校验放入折叠「安装须知」，未签名提示始终在测试下载前可见；绑定成功后不再显示安装说明。「连接器」模式从不经 Worker 拨号，无公网目标；首个会话仍在 CredSSP 前独立核对 Windows 证书。TLS/NLA、ACK、背压与禁止 TURN 不变。Go `tools/rdp-peer/` 的 Windows x64 服务运行于 LocalService，独立 SID/ACL、DPAPI、可卸载，仅拨站点授权的本机回环 RDP 端口（默认 3389），不属于 SSH 工作区。`scripts/test-rdp-peer.mjs` 回环互操作不替代真机。
+
+- 证书确认（#216）：首次信任及明确换信共用有界等待；新客户端用票据控制帧 `certRotation: true` 声明可处理已有指纹的确认，旧客户端的行为不变。上游读 EOF、读异常和写失败走同一有界保持路径，关闭上游但保留浏览器确认与续租。浏览器确认限 85s、中继限 90s；尚未收到 `cert_wait` 时最多保持 5s，重复消息不能延长。只有信任已保存且收到中继 `cert_reconnect`，父工作区才可重连一次；新运行帧必须核对确认后的设备修订与 SHA-256 指纹后才能出票，重连 TLS 叶证书再次变化直接拒绝，不二次换信。禁止 iframe 自行刷新或按字节数、一般断线、租约失效、NLA/FreeRDP 错误猜测重试。租约失效与上游中断分别提示，不记为 Windows 主动关闭。
+
+- 入口、生命周期与验收见 `docs/rdp.md`。Wrangler 的 `rdp-entry.ts` 重导出原 DO，显式导入有界 Data/Text 模块；不添加 `[assets]`，不削弱原生 `ctx.access`。旧 P0 路由返回 404，CI 不读取临时目标或启动 Docker；FreeRDP 由维护者显式重建后随代码提交，普通 SSH 页面不下载 WASM。随包提供客户端资源时，HTTPS 站点公开 RDP 能力，不再读取部署开关；RDP 路由仍须验证登录。
+- `rdp_profiles` 独立、每账户授权；仅连接器模式不保存目标主机或端口，中继仅接受公网 IPv4 / 全球可路由 IPv6 / 公网域名 + 可配置 TCP 端口（默认 3389，`src/tcp-port-policy.ts` 的受限端口与 SSH/MCP 共用）或已配置 Tunnel 主机名（域名不拼端口）；Access Service Token 加密且换域不继承。票据仅通过已认证同源 WebSocket 首帧提交，单用、绑定浏览器和修订。不要把 HTTP/WS 控制、密码或目标路由混入 Windows 字节流；新建或编辑时须有完整 Windows 登录，用户名默认 Administrator、域可选，密码按账户 AES-GCM 加密到 rdp_profile_options，与 SSH 一样不是独立 KMS。卡片列表只返回所属账户的展示用户名（不含域、密码或令牌），新写入独立加密显示名，旧记录首次读取按归属/修订回填密文；普通详情 GET 和 relay claim 不下发 Windows 登录明文。同源 POST login-identity 仅回填用户名/域，绝不回传密码。保持同目标/身份时编辑可留空保留密码，修改用户名/域/线路/主机/直连端口则须提交完整新凭据。旧缺凭据行仍列出但不可出票；点「补全配置」先编辑，不在桌面上提供输入或连接按钮。删除设备一并销毁保存的登录信息。仅卡片发起的同源 connect POST 带匹配修订与浏览器一次性 P-256 公钥才随 no-store 票据交付密文。UserDBDO 以临时 ECDH/HKDF-SHA256/AES-GCM 封装，绑定源、设备、修订、线路、票据及双方公钥，异步后复核设备再出票；Worker 白名单校验，混合版本、旧明文响应或解密失败不降级。connect 独立 ABI，普通续租/信任保持兼容；直连回退、证书重连各用新密钥且只打开最终选中线路的封装。私钥不导出、不落盘、不写日志，浏览器解密后仅交给 FreeRDP；这不防能控制浏览器/页面的脚本，也不替代 HTTPS。保持 NLA。WASM 在 TLS 握手后、CredSSP 前读取实际 Windows 叶证书 DER SHA-256；不匹配先阻止登录，同时显示旧/新指纹。仅用户独立核对并明确点击「更新指纹并连接」后，可通过同源 `PUT /api/rdp/profiles/:id/trust` 以账户、档案修订、有效租约及精确 `previousFingerprint` 原子替换。换信推进修订，只保留本次待决握手的租约及已绑定连接器，旧修订/票据失效。未保存的指纹仍走首次确认，不推进修订；旧格式请求不得换信。两种确认均须持久化成功才允许进入 NLA。TOFU 首连仍须用户独立核对；确认过期/关闭或写失败必须拒绝。不允许 CRUD 覆盖指纹，同线路、同主机、同端口编辑保留，换线路、主机或直连端口才重置。清理须有界，确认代表 WASM 已消费而不是已绘制。
+- Linux / Windows Server 平分既有「添加服务器」弹窗顶部的可用宽度，默认 Linux；隐藏字段禁用，不参与另一类型的提交。共用服务器卡片网格，不另挂新增入口；仅新增可切换，编辑不转换协议。`rdp_profiles` 不挂接 SSH、SFTP、MCP、Agent、分享或跳板。更新/删除撤销旧票据和租约，定期复核但不承诺强制注销 Windows。Windows 标签复用 SSH 规范化；卡片共用 SSH 主机行与复制：直连显示掩码 IP 或域名及实际端口，只复制完整主机（不含端口），隧道仅显示/复制域名。卡片展示用户名与最近连接，按用户名可搜索。所有卡片先一起排序再分页；SSH SQLite UTC 时间与 RDP Unix 毫秒使用同一时间轴。仅桌面首帧触发一次已协商的 desktop_ready，Worker 按有效租约、归属和修订记服务端时间，不记出票、传输握手、认证失败或取消，不更新设备修订/编辑时间；换目标重置，旧设备不虚构历史。`/rdp/:id` 是隔离的同标签 CloudSSH 主壳，`/rdp/:id/client` 仅允许同源嵌入，沿用主题；不全站加 COEP：仅有客户端资源、HTTPS 首页（可带 lang）并核实当前登录时下发 COOP/COEP，保留原用户空间文档以直接打开/返回；登录、登出、OAuth/Turnstile 与特殊查询入口不使用隔离。含普通/账户变体的首页使用私有重验证、区分 ETag，不能用日期跨变体 304。云端凭据不能因加载书签、前进/返回或刷新而自动取回。初始分辨率取实际可用区域；只有收到 DISP 能力才动态协商，隔离顶层 /rdp/:id 已由 Worker 校验身份及归属，直接启动工作区，不再渲染首页加载卡或重复初始化配置/列表；仍须消费一次性打开意图，刷新、书签与历史恢复不重新出票，同文档返回时先关闭 socket、销毁运行帧，再通过 no-store 的 /api/auth/me 在有界时间内核实 id、完整账户 username 与 github_id；核验期间用模态层阻止访问旧列表，失败或换号进入正常初始化。同账户保留搜索、分页、SSH 标签与原列表，不重读首页配置。单行工具栏含可展开的连接质量及「全屏 / 返回」，首帧就绪说明不单占行，保持错误/证书提示可见。全屏只作用于父层容器，运行帧不获 fullscreen 权限；默认仅本地缩放，切换与系统 Esc 恢复期间固定运行帧 CSS 视口，不因进入全屏重配远端。#213：仅在首帧就绪、协商 DISP 且已进入全屏时显示分辨率选择；明确选择适配全屏（沉降后用工具栏下方 CSS 尺寸）或 720p/1080p 才调整逻辑视口，经现有 SDL/能力与尺寸上限请求 Windows 调整。选项不持久化，退出清掉待定调整并恢复普通窗口同步；不改默认 Worker 路由或借用 SSH 地区 hint。全屏以运行帧内真实 canvas 的逻辑边界为源，父层沿横纵轴分别缩放至工具栏下的全部可用区域；只去掉页面留白，不裁桌面，屏幕比例不同时允许本地拉伸。不能用覆盖裁剪或偷偷更改 iframe 逻辑尺寸来消除底边；退出恢复普通窗口，指针用浏览器原生逆变换映射，不另发输入。普通窗口尺寸稳定后仍按已协商的 DISP 调整。不通过改域/改路由规避安全拦截。`frontend/src/rdp-latency.ts` 的详情是父工具栏内的可键盘/触摸展开层，不改变画布尺寸、焦点默认或全屏逻辑。连接就绪且页面可见时约每 5s 执行一次 ID 匹配探针（直连 DataChannel／中继 WS），不刷新空闲或混入 RDP 流；通道显示最新和 30s 峰值。WebRTC 线路优先使用 `transport.selectedCandidatePairId` 对应的 `currentRoundTripTime`，只在同一有效 pair 的 STUN `responsesReceived` 增长时刷新，不能用 getStats 报告时间戳或未选 pair 推断；无近期线路 RTT 要标为「通道」。路径变化/后台返回清采样基线，迟到读数不恢复历史；仅一个在途 getStats，不阻塞 RDP 字节或探针。接收峰值是浏览器 adapter 已接收减 WASM 已读的采样间内的字节高水位，不是画面绘制或全路径队列；不因读数改 ACK/1MiB 窗口、分辨率或线路，不上报。Windows RTT 仍取 FreeRDP 收到的 MS-RDPBCGR 平均值；缺样显示横线，不伪造输入到画面的时延。新生产链路需独立双线、Access 与弱网真机验收，不沿用 P0 作为发布结论。
+
+- RDP 激活与首帧：两条线路共用同一 FreeRDP 3.33.1 WASM。`/timeout:45000` 同时设置原生连接与激活期限（后者原为 9s）；`-multitransport` 不宣告未编入的 RDP UDP 能力，不改外层 WebRTC。传输就绪后等 TLS 证书 30s、人工确认 85s、指纹匹配或明确保存后等首帧 60s，重复回调不续期。区分原生激活期限和网页无首帧：前者由原生超时分支快照，只有匹配的错误才显示 `ERRCONNECT_ACTIVATION_TIMEOUT`。后者在证书核验后区分网页等待到期、客户端退出/异常与传输关闭/错误，按需读本实例最后的非 INITIAL 状态（仅 NLA 可附子状态）；只在状态迁移时更新单个原子整数，断开清理不能擦除，不保留 RDP/NLA 对象指针、不轮询。只展示白名单，缺失/未知不猜测，不覆盖明确认证、证书、租约或图形错误。`ACTIVE` 仍不等于 SDL 已绘制首帧。核验证书后的收包增量只是独立传输观察，不存内容；禁止逐 PDU DEBUG、推断服务器结果或自动重试。证书、DISP 和收包均不是登录或首帧证明。保持 NLA、TOFU、无自动改线/重试；2025/2022 对照与事件核查见 `docs/rdp.md`。公网 TCP 绑定诊断只在核验证书后、最终 direct 档案走 relay 时采样：在原生 `pubKeyAuth` 写之前/之后标定浏览器最后一个实际发出的加密分片，以相应累积 ACK 和其后的入站字节衡量传输；未观测到完整写边界返回未知，决不能拿协商前的 ACK 当作绑定写确认。第三项只由 `PUB_KEY_AUTH` 中完整解码 `TSRequest` 后置位（错误回复也算，不证明绑定获准）。原生超时时冻结、首帧或结束时清理，只用现有 ACK 与固定状态，不记录报文、改时限或主动重试。写已确认但浏览器无回包时，协商了 `bindingReturn` 的公网 TCP 中继可在同一 WS 登记一次精确发送偏移；只在已有的成功续租时报告回程，最多四次，不进 TCP、不刷新空闲。以实际 TCP `write` 开始前的出站偏移标记每次非空读，保留到首个对应 `ws.send` 成功，不能将旧数据等待窗口后才转发误报为新读。只显示截至原生截止已收到的最近中继采样及标记后秒数，不当作超时时刻的 TCP 快照，未采样不可推断无回复；旧两端、WebRTC/Tunnel 不发新控制。
+
+- RDP 的 WinPR 浏览器客户端按 MS-NLMP §3.3.2 签发 NTLMv2 响应：沿有界 AV 列表到 `MsvAvEOL`（含结束项）再加 `Z(4)`，不能把缓冲区容量或固定截去若干字节当作实际长度。同时随包 LibreSSL 4.3.3 在 `ssl/ssl_tlsext.c` 为非 DTLS 的 TLS 1.3 客户端通告 `psk_key_exchange_modes`（`psk_dhe_ke`，保持 `tlsext_psk_client_needs` 为 0 不启用 PSK 恢复，不强制降级 TLS 1.2），避免 Server 2025 Schannel 在 TLS 1.3 CredSSP 阶段跳过票据或静默超时。两项修正在 `scripts/build-freerdp.sh` 应用；`rdp-native-input.spec.ts` 校验 ClientHello 扩展 `45` 与 `pyspnego` 双向绑定（显式 `CLOUDSSH_TEST_CREDSSP_PYTHON` 启用 TLS 1.2/1.3 到 MCS 即止，禁止记录令牌、读取委托凭据或联网访问 Windows；参考端通过不等于目标机首帧）。
+
+- RDP 端口（#208）：直连用与 SSH 相同的主机／端口布局；Tunnel 禁用隐藏端口并由 cloudflared 配置。旧设备的 `rdp_profile_options` 幂等补列，默认为 3389；编辑省略端口保留原直连端口，不能静默切回 3389。改端口重置凭据继承、TOFU 和最近连接，撤销旧票据/租约。仅以 UserDB claim 的权威端口出站；旧中继不领取非默认端口租约，WASM 的 `/v:127.0.0.1:3389` 只是适配器占位。WebRTC 连接器默认复用已保存的公网直连 `port`，无此端口时用 3389；表单只填一次，留空用 3389，不能推断 NAT 内外端口映射。同一目标保留旧 `connector_port` 的非默认覆盖值（3389 表示自动）；只改变有效本机覆盖端口时重置 TOFU 和最近连接、撤销旧票据/租约，但保留绑定。待机以白名单 `X-RDP-Device-Caps: port-v1` 声明能力（仅特性提示，签名挑战仍是授权），邀请仅向具备能力的设备携带非默认权威端口；旧连接器的非默认端口出票被快速拒绝 `peer_port_unsupported`（有备用线路则静默回退中继，纯连接器模式显示升级提示）。连接器仍仅拨 127.0.0.1 回环，端口经 `isRdpPort` 校验。仅保存的 `direct` 设备且最终出票走 `relay` 时，以同源、同修订档案的规范主机（无端口、裸 IPv6）设置 FreeRDP `/server-name`，构造 CredSSP `TERMSRV/<host>`；DNS 名也用于 TLS SNI，IP 字面量不发 SNI。不把 Tunnel 入口或连接器标签当作 Windows 身份，不探测 PTR 或从证书猜名；保留实际 TLS 指纹与 NLA 门控。已核验证书后首帧前的公网 TCP 中继 EOF/读失败/写失败仅映射为固定本地提示，不回显原始关闭原因、不据此归因。
+- RDP 双栈直连与 DDNS：`parseRdpDirectHost` 共享规范域名/字面量，保存稳定主机名，不保存 DNS 结果。不复用 SSH 的宽松查验：`rdp-direct-dns.ts` 在每次拨号并行读取固定 DoH 源的 A/AAAA，预算 2.5s、每响应 ≤12KiB / 64 条；解析失败、截断、无地址或任何非公网记录则拒绝。仅传已验证字面量给 `connect`，至多 3 个、IPv4 与 IPv6 交错尝试，所有失败或取消的 socket 及时清理。仅 TCP 建连前可回退；DNS 改址不改已存目标或 TOFU，任何证书不匹配仍在 CredSSP 前拒绝。私网目标仍走 Tunnel，不能放宽 Worker 直连；真实 IPv6/AAAA-only/双栈首帧须用部署后的 Worker 与授权 Windows 验收。
 - RDP 键鼠：打开工作区时不要默认聚焦「返回」。首帧与全屏切换后交还画布焦点，保留明确选择的返回按钮和证书弹窗；RDP 模态期间 SSH 的 Esc 返回快捷键不得改变底层视图。仅在就绪画布上取消右键菜单及前进/后退侧键的浏览器默认行为，不截断 SDL 指针事件、不屏蔽站点导航。FreeRDP 启动前在 MEMFS 写入 `SDL_KeyModMask: ["KMOD_NONE"]` 禁用本地快捷键，不用 JS 改写远端扫描码；更新随包客户端时用 `rdp-native-input.spec.ts` 验证其实际读取路径。
 
 ## SSH 兼容增强边界
+
+- SSH 保活（#211）：每个 SSH 会话最多一个排队或待答探针，在发送锁内取得实际出站 uint32 序号，写入前登记。标准 81/82 和长度恰为 5、被拒序号匹配的 `SSH_MSG_UNIMPLEMENTED` 均可确认本轮 RTT；无关/过期类型 3 不能确认。回复、写失败、超时或关闭只结算一次，写入完成不得复活已确认探针。保留 25s 周期、写成后 10s 等待、3 次失败和独立 60s 无入站保护；保活不是用户活动，不按设备型号放宽超时。
 
 - 远端剪贴板（#204）：xterm OSC 52 仅接受 `c` 目标的非空 UTF-8 文本（最多 64KiB，不含 TAB/CR/LF 之外的终端控制字符）。忽略查询、清空和其他选择目标，不读取或回传本机剪贴板。不另设应用授权：仅前台 Shell 就绪的非分享会话，在一次可信终端操作后的 2.5 秒内受理最多一个有效请求，先用浏览器原生 Clipboard API 写入。没有本地操作的输出不写入、不提示；原生写入失败才显示 30 秒有效的单次「复制」按钮，重试仍失败才报告权限错误。自动路径不回退 execCommand、不读剪贴板。只留一次在途与最新待写，切标签/退出终端/页面失焦/断线丢弃待决文本和手势，不持久化。
 - `frontend/package.json` 的 `bcrypt-pbkdf@1.0.2` 仅用于浏览器解锁，不是生产 SSH 协议库。支持 OpenSSH bcrypt + AES-CTR 与 PKCS#8 PBES2/PBKDF2 + AES-CBC；口令不上传、不持久化，解锁私钥仍进入 Worker 签名。匿名导入关闭凭据记忆；保存服务器必须单独同意按既有账号加密存储（非独立 KMS），编辑器代际变化后禁止迟到解锁结果提交。预算与许可见 `docs/ssh-compatibility.md`，不要无界执行用户提供的 KDF 参数。
@@ -519,7 +573,7 @@ release: 发布 vX.Y.Z <主题>版本（如 `release: 发布 v1.10.2 工作流�
 | Production | `cloudssh` | `main` | `<name>.workers.dev` + 自定义域名 |
 | Test | `cloudssh-test` | `test` | `<name>-test.workers.dev` + 自定义域名 |
 
-两个环境的 Durable Objects（SSHSessionDO、UserDBDO、SSHShareDO、MCPExecutionDO）数据完全隔离。
+两个环境的 Durable Objects（SSHSessionDO、UserDBDO、SSHShareDO、MCPExecutionDO、RdpAuthorityDO、MobileAuthDO）数据完全隔离。
 
 ### 部署方式
 
@@ -541,13 +595,15 @@ pnpm run deploy:test     # 部署 test 环境
 
 **方式三：GitHub Actions（CI/CD）**
 
-官方 CI（`deploy.yml` / `github-pages.yml` / `ssh-interop.yml`）所有 job 均在分配 runner / 展开 matrix 前通过 `github.repository_owner == 'newbietan'` 限定维护者仓库，勿改为 `github.actor` 判断：外部贡献者向官方仓库提交 PR 时仍需正常检查。其他所有者的 Fork 不运行部署、Pages 或互操作 CI；GitHub 可能保留 Skipped 记录，但不执行 runner 任务。Cloudflare 面板 / Git 集成部署独立于这些工作流，无需启用 Actions 或配置 CI 的 Cloudflare Secrets。`tests/workflow-policy.test.ts` 逐个检查非同步工作流的 job 级 owner 限制，新增工作流须沿用该策略。
+官方 CI（`deploy.yml` / `github-pages.yml` / `ssh-interop.yml` / `rdp-connector.yml`）所有 job 均在分配 runner / 展开 matrix 前通过 `github.repository_owner == 'newbietan'` 限定维护者仓库，勿改为 `github.actor` 判断：外部贡献者向官方仓库提交 PR 时仍需正常检查。其他所有者的 Fork 不运行部署、Pages 或互操作 CI；GitHub 可能保留 Skipped 记录，但不执行 runner 任务。Cloudflare 面板 / Git 集成部署独立于这些工作流，无需启用 Actions 或配置 CI 的 Cloudflare Secrets。`tests/workflow-policy.test.ts` 逐个检查非同步工作流的 job 级 owner 限制，新增工作流须沿用该策略。
 
 - `test` 的 push、目标为 `test` 的 PR 与 `test` 手动执行负责完整验证：冻结依赖、类型检查、单元/集成测试、前端构建、Chromium 和移动 WebKit。仅 `test` push 复用已构建产物部署 `cloudssh-test`。
 - `main` 的 push、目标为 `main` 的 PR 与 `main` 手动执行只核验发布内容。`scripts/ci-verify-tested-release.mjs` 用只读 GitHub API 核对当前 checkout 的 Git tree（PR 用待合并树，不是 PR 头）与同一仓库最近 30 条成功 `test` push 的记录；只接受对应尝试的全量测试与测试环境部署均成功，允许 Squash SHA 不同但拒绝任何文件差异。同仓库 `test → main` 发布 PR 若尚无证明，且 PR 待合并树与 `test` 头相同，则等待该头的真实 `test` push：允许 90 秒索引延迟，整段等待最多 60 分钟；仍须同一尝试的全量步骤成功才放行。最终 `main` push / 手动核验不等待。无匹配或 API 失败时阻断生产；禁止用 PR、手动或缩减档位记录冒充。PR 和手动运行不注入 Cloudflare Secrets，不用 `pull_request_target` 执行未信任代码。
 - 仅 `main` push 且核验通过后冻结安装、构建并部署 `cloudssh`，不下载 Playwright、不重跑测试、不取用其他运行的产物执行部署。部署 Secrets 仅注入 Wrangler 步骤。
+- 生产部署成功后，`sync-released-test` 仅对官方 `main` push 运行，最多 3 分钟。只执行已部署的 `main` 代码，用仓库原生 `GITHUB_TOKEN`（独立 job 的 `contents: write` / `pull-requests: read`，无 PAT 或 Cloudflare Secrets）。必须唯一匹配已合并的同仓库 `test → main` PR、部署 SHA、发布证明的确切 test 头和同一 Git tree；写前复核两个远端分支，仅以已验证的原 test SHA 作 `--force-with-lease` 更新 `refs/heads/test`。新提交（即使同树）或删除均不覆盖，不以新租约重试。不触发新的 GitHub Actions push 构建；Cloudflare 独立 Git 集成不受此规则控制。普通开发推送的测试和部署规则不变。
 - Worker CI 仅取消同 PR 的过期校验；`test` 验证/部署、发布 PR 核验、`main` push 或手动核验、生产构建/部署的 job 上限分别为 30/65/5/10 分钟。SSH 互操作仍独立执行。
 - GitHub Pages（`github-pages.yml`）只在 `main` 的 `docs/index.html` 或 `docs/theme-editor/**` 变更时自动发布；发布包只含这两处，普通文档和 `test` push 不部署。可在 `main` 手动重新发布。Pages 同一目标串行，不取消进行中的部署。上传与部署共用含 `github.run_id` 和 `github.run_attempt` 的产物名；`scripts/ci-wait-pages-artifact.sh` 有界重试只读查询，核对上传 ID、名称、所属 run 和未过期状态后才部署，不自动重试部署写操作。重跑旧 run 不会载入新工作流。
+- `rdp-connector.yml` 通过 `scripts/package-rdp-connector.sh` 验证构建哈希并生成 Windows x64 正式 ZIP 与 SHA-256，独立 Windows runner 验证 SCM/ACL/DPAPI，无部署/Secrets 或自动 Release。维护者核对提交和两 job 成功后发布固定 `rdp-connector-v3` 资源；正式包不要求 Authenticode 或时间戳、不标作预览，遵守 Windows 本机策略。正常 `rdp-entry.ts` 只读取固定官方 ZIP，HTTPS 重定向只跟一次至 GitHub 专用下载主机，不转发身份，找不到就 503。仅官方 `test` push 编译同提交的 ZIP 并用 `rdp-preview-entry.ts` 提供标记的测试下载，不从正式入口回退。详见 `docs/rdp-peer.md`。
 - Fork 仅按需运行上游 `main` 同步（`sync-upstream.yml`）：手动执行无需变量；定时同步默认关闭，仅 `AUTO_SYNC_UPSTREAM=true` 开启，删除或设为 `false` 即关闭
 
 > **仅 `test` push** 可用 `bash scripts/push-test.sh --e2e=chromium` 或 `--e2e=skip` 调试，不可作为生产验证凭据。助手在干净 `test` 分支附加一次空提交，不改写代码提交；CI 只认顶端严格匹配的单父空提交，不读仓库变量，同一运行的重跑保留原档位。发布候选（包括引入新流水线的第一次发布）用普通 push，等 `Validate test` 全量通过并完成测试部署，再核对发布 PR 的 `Verify tested release`。合并前 `main` 若已变化，应先同步到 `test` 并全量验证最终内容。本地 `deploy` / `deploy:test` 命令不变。
@@ -603,11 +659,4 @@ CLI: `npx wrangler secret set <SECRET_NAME>`
       - 正文必须说明本次版本的更新内容：包含提交列表、关联 Issue/PR、验证结果。
       - **Issue 默认保持 open**：发布 PR 正文不得使用 `Closes #xxx` / `Fixes #xxx` 等自动关闭关键字，除非用户明确要求关闭；关联 Issue 仅以「关联 Issue：#xxx」形式列出，由用户后续手动关闭（用户可能仍有反馈需要跟进）。
    3. **PR 的审核与合并由用户手动完成**：AI 创建 PR 后应等待用户审核并合并，不得自行合并或使用管理员旁路合并。
-   4. 用户合并 PR 到 `main` 后（生产环境自动部署），AI 执行以下命令同步本地分支：
-
-      ```bash
-      git fetch origin && git reset --hard origin/main && git push origin test --force
-      ```
-
-      - 该操作使本地 `test` 分支与已发布的 `main` 完全一致。
-      - 若此前还有未发布的 `test` 提交，会被强制覆盖，请确认已合并完成后再执行。
+   4. 用户合并后，生产部署与远端 `test` 对齐由上述 CI 分开完成；不要再从本地强推。需要更新本地时先 `git fetch origin`。仅在远端已对齐、当前分支是 `test`、工作区干净且本地 HEAD 仍是该发布 PR 原头时，可用 `git reset --keep origin/test` 对齐本地；已对齐则不操作。任何未发布提交或未提交修改都要保留。同步跳过或失败时看该 job 的 Summary/日志，不覆盖新工作，不放宽保护规则，也不因此重新部署生产。

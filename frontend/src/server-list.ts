@@ -1,4 +1,11 @@
+import {
+  type CredentialKind,
+  type CredentialSummary,
+  formatKeyTypeLabel,
+  shortKeyFingerprint,
+} from '../../src/credential-schema';
 import { readApiJson } from './api-errors';
+import { CredentialManager } from './credential-manager';
 import { notifyServerRemoved, serverOwnerKey } from './server-removal';
 import { agentSessionDraftKey } from './agent/session-draft';
 import type { AppConfig } from './app-bootstrap';
@@ -14,8 +21,9 @@ import { ShareManager } from './share-manager';
 import type { SSHHostInfo } from './terminal';
 import { confirmAction, notify } from './ui-feedback';
 import { formatTimestampWithRelative } from '../../src/server-memory-schema';
-import { RDP_DEFAULT_PORT, isRdpId, type RdpCard, type RdpProfile } from '../../src/rdp-schema';
+import { RDP_DEFAULT_PORT, isRdpId, type RdpCard, type RdpConnector, type RdpProfile } from '../../src/rdp-schema';
 import { RdpManager } from './rdp-manager';
+import { RdpConnectorSetup } from './rdp-connector-setup';
 
 interface UserInfo {
   id: number;
@@ -32,6 +40,8 @@ export interface ServerConfig {
   port: number;
   username: string;
   auth_method: 'password' | 'publickey' | 'none';
+  credential_id?: number | null;
+  credential_name?: string | null;
   region?: string | null;
   inferred_hint?: string | null;
   tags: string[];
@@ -58,6 +68,7 @@ interface ServerSavePayload {
   auth_method: 'password' | 'publickey' | 'none';
   tags: string[];
   credential?: string;
+  credential_id?: number | null;
   region?: string;
   jump_server_id?: number | null;
   transport_type?: 'direct' | 'cf_tunnel';
@@ -113,7 +124,7 @@ export function filterServers(
   return servers.filter((server) => {
     const matchesQuery =
       !normalizedQuery ||
-      [server.name, server.host, server.username].some((value) =>
+      [server.name, server.host, server.username, server.credential_name ?? ''].some((value) =>
         value.toLocaleLowerCase().includes(normalizedQuery)
       );
     const matchesTag =
@@ -175,10 +186,13 @@ export class ServerList {
   private servers: ServerConfig[] = [];
   private rdpProfiles: RdpCard[] = [];
   private readonly rdp?: RdpManager;
+  private readonly rdpConnector?: RdpConnectorSetup;
   private readonly modalEvents = new AbortController();
   private disposed = false;
   private modalKind: 'ssh' | 'rdp' = 'ssh';
   private rdpSaving = false;
+  private sshSaving = false;
+  private savedSshForm: string | null = null;
   private listState = {
     ssh: { generation: 0, loaded: false, failed: false, pending: false },
     rdp: { generation: 0, loaded: false, failed: false, pending: false },
@@ -188,6 +202,11 @@ export class ServerList {
   private onConnect: (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => void;
   private editingServerId: number | null = null;
   private editingOriginalAuthMethod: ServerConfig['auth_method'] | null = null;
+  private editingOriginalCredentialId: number | null = null;
+  private modalSelectedCredentialId: number | null = null;
+  private modalFallbackCredentialName: string | null = null;
+  private credentials: CredentialSummary[] = [];
+  private readonly credentialManager: CredentialManager;
   /** 入口隐藏时保留已存团队标识，避免普通编辑把 cf_ssh_ca_team 清成 null。 */
   private editingOriginalCfTeam: string | null = null;
   private modalAuthMode: 'password' | 'key' | 'none' | 'cf_ca' = 'password';
@@ -217,8 +236,17 @@ export class ServerList {
     this.onConnect = onConnect;
     this.sharingEnabled = config.sshSharingEnabled === true;
     this.cfSshCaEnabled = config.authMode === 'cf_access';
+    this.credentialManager = new CredentialManager({
+      onChanged: (items, createdId) => this.handleCredentialsChanged(items, createdId),
+      onFilterServers: (credentialName) => this.applySearchFilter(credentialName),
+    });
     const fields = document.querySelector<HTMLFieldSetElement>('#server-rdp-fields');
-    if (config.rdpEnabled === true && fields) this.rdp = new RdpManager(fields, () => this.syncRdpSubmit());
+    if (config.rdpEnabled === true && fields) {
+      if (config.rdpConnectorEnabled === true) this.rdpConnector = new RdpConnectorSetup(
+        id => { if (!this.disposed) this.openRdp?.(id); }, () => { void this.fetchRdpProfiles(); }, config.rdpConnectorPreview === true);
+      this.rdp = new RdpManager(fields, () => this.syncModalSubmit(), !!this.rdpConnector,
+        row => { if (!this.disposed) this.rdpConnector?.open(row, false); });
+    }
     try {
       const savedSort = localStorage.getItem(SERVER_SORT_STORAGE_KEY) as ServerSortMode | null;
       if (savedSort && ['recent', 'updated', 'created', 'name'].includes(savedSort)) {
@@ -237,9 +265,12 @@ export class ServerList {
     this.modalEvents.abort();
     this.servers = [];
     this.rdpProfiles = [];
+    this.credentials = [];
     document.getElementById('server-grid')?.replaceChildren();
     document.getElementById('server-list-notice')?.classList.add('hidden');
+    this.credentialManager.dispose();
     this.rdp?.dispose();
+    this.rdpConnector?.dispose();
     this.hideModal();
   }
 
@@ -314,6 +345,13 @@ export class ServerList {
       document.querySelector<HTMLTextAreaElement>('#server-private-key')!, 'server-private-key-file', this.modalEvents.signal);
     // 退出登录
     document.getElementById('logout-btn')?.addEventListener('click', () => this.logout());
+
+    // 凭据库按钮
+    document
+      .getElementById('credentials-btn')
+      ?.addEventListener('click', () => {
+        void this.credentialManager.open();
+      }, { signal: this.modalEvents.signal });
 
     // 添加服务器按钮
     document
@@ -391,8 +429,12 @@ export class ServerList {
       }
     });
 
-    // Modal 提交
-    document.getElementById('server-form')?.addEventListener('submit', (event) => {
+    // Modal 提交与当前表单状态。RDP 字段由 RdpManager 同步。
+    const form = document.getElementById('server-form');
+    for (const event of ['input', 'change']) form?.addEventListener(event, () => {
+      if (this.modalKind === 'ssh') this.syncModalSubmit();
+    }, { signal: this.modalEvents.signal });
+    form?.addEventListener('submit', (event) => {
       event.preventDefault();
       if (this.disposed) return;
       if (this.modalKind === 'rdp') void this.saveRdp();
@@ -409,6 +451,31 @@ export class ServerList {
     document.getElementById('server-empty-password')?.addEventListener('change', () => {
       this.setModalAuthMode(this.modalAuthMode);
     });
+
+    // Modal 凭据来源选择与快捷管理
+    document.getElementById('server-credential-source')?.addEventListener(
+      'change',
+      (event) => {
+        const raw = (event.target as HTMLSelectElement).value;
+        const parsed = raw ? Number(raw) : null;
+        this.modalSelectedCredentialId =
+          parsed !== null && Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+        this.syncCredentialSourceUI();
+        this.syncModalSubmit();
+      },
+      { signal: this.modalEvents.signal }
+    );
+    document.getElementById('server-credential-manage-btn')?.addEventListener(
+      'click',
+      () => {
+        const currentKind: CredentialKind = this.modalAuthMode === 'key' ? 'publickey' : 'password';
+        const hasAnyOfKind = this.credentials.some((c) => c.kind === currentKind);
+        void this.credentialManager.open(
+          hasAnyOfKind ? undefined : { createKind: currentKind, closeAfterCreate: true }
+        );
+      },
+      { signal: this.modalEvents.signal }
+    );
 
     // Modal 认证方式切换
     document
@@ -602,11 +669,8 @@ export class ServerList {
       this.bindHostCopy(entry.row.id, entry.row.host);
       if (entry.kind === 'rdp') {
         const { row } = entry;
-        document.getElementById(`rdp-open-${row.id}`)?.addEventListener('click', () => {
-          if (this.disposed) return;
-          if (!row.hasLogin) this.editRdp(row);
-          else this.openRdp?.(row.id);
-        });
+        const open = document.querySelector<HTMLButtonElement>(`#rdp-open-${row.id}`);
+        open?.addEventListener('click', () => { void this.openWindowsCard(row, open); });
         document.getElementById(`rdp-edit-${row.id}`)?.addEventListener('click', () => this.editRdp(row));
         document.getElementById(`rdp-delete-${row.id}`)?.addEventListener('click', () => { void this.deleteRdp(row); });
         continue;
@@ -691,11 +755,32 @@ export class ServerList {
 
   private renderHostRow(id: string | number, host: string, port: number | null): string {
     const masked = maskIPAddress(host);
+    const display = Number.isInteger(port) && masked && host.includes(':') ? `[${masked}]` : masked ?? host;
     const copyLabel = this.escapeAttr(t(masked ? 'server.clickToCopyIP' : 'server.clickToCopyHost'));
     return `<div class="server-card-meta-row flex items-center gap-2 min-w-0">
       <span class="text-dim">${t('server.hostLabel')}</span>
-      <button type="button" class="host-ip-badge server-host-badge min-w-0 truncate" id="host-badge-${this.escapeAttr(String(id))}" title="${copyLabel}" aria-label="${copyLabel}">${this.escapeHtml(masked ?? host)}${Number.isInteger(port) ? `:${port}` : ''}</button>
+      <button type="button" class="host-ip-badge server-host-badge min-w-0 truncate" id="host-badge-${this.escapeAttr(String(id))}" title="${copyLabel}" aria-label="${copyLabel}">${this.escapeHtml(display)}${Number.isInteger(port) ? `:${port}` : ''}</button>
     </div>`;
+  }
+
+  private async openWindowsCard(row: RdpCard, button: HTMLButtonElement): Promise<void> {
+    if (this.disposed || button.disabled) return;
+    if (!row.hasLogin) return this.editRdp(row);
+    if (row.route === 'connector' && this.rdpConnector && (!row.connector || ['unbound', 'waiting', 'other_origin'].includes(row.connector.state))) {
+      // The user may have closed the installer guide before Windows came online. A stale card must not
+      // send them back through setup when they explicitly ask to open the already installed desktop.
+      button.disabled = true;
+      const connector = await fetch(`/api/rdp/profiles/${row.id}/connector`, { cache: 'no-store', redirect: 'error',
+        signal: AbortSignal.any([this.modalEvents.signal, AbortSignal.timeout(4000)]),
+      }).then(res => res.ok ? res.json() as Promise<RdpConnector> : undefined).catch(() => undefined);
+      button.disabled = false;
+      if (this.disposed || !button.isConnected) return;
+      if (connector?.state !== 'online' && connector?.state !== 'offline') {
+        this.rdpConnector.open({ ...row, connector: connector ?? row.connector });
+        return;
+      }
+    }
+    this.openRdp?.(row.id);
   }
 
   private renderRdpCard(row: RdpCard): string {
@@ -708,9 +793,9 @@ export class ServerList {
         <span class="shrink-0 text-[10px] text-muted border border-dim px-2 py-0.5">RDP</span>
       </div>
       <div class="space-y-1.5 text-xs text-muted mb-4">
-        ${this.renderHostRow(row.id, row.host, row.route === 'direct' ? (row.port ?? RDP_DEFAULT_PORT) : null)}
+        ${row.route !== 'connector' ? this.renderHostRow(row.id, row.host, row.route === 'direct' ? (row.port ?? RDP_DEFAULT_PORT) : null) : ''}
         <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.userLabel')}</span><span class="text-on-surface truncate" title="${this.escapeAttr(row.username ?? '—')}">${this.escapeHtml(row.username ?? '—')}</span></div>
-        <div>${t(row.route === 'tunnel' ? 'rdp.tunnel' : 'rdp.direct')}</div>
+        <div>${t(row.route === 'connector' ? 'rdp.connectorRoute' : row.route === 'tunnel' ? 'rdp.tunnel' : 'rdp.direct')}</div>
         <div class="server-card-meta-row flex items-center gap-2 min-w-0"><span class="text-dim">${t('server.lastConnected')}</span><span class="text-on-surface truncate" title="${this.escapeAttr(connected)}">${this.escapeHtml(connected)}</span></div>
         ${(row.tags ?? []).length ? `<div class="flex flex-wrap gap-1 mt-3">${row.tags.map(tag => `<span class="text-[9px] text-primary border border-[var(--border-strong)] px-1.5 py-0.5">#${this.escapeHtml(tag)}</span>`).join('')}</div>` : ''}
       </div>
@@ -801,6 +886,14 @@ export class ServerList {
         </button>`
       : '';
 
+    const hasSharedCredential = !isCfCa && server.credential_id != null;
+    const authBadgeTitle = hasSharedCredential
+      ? ` title="${this.escapeAttr(t('credentials.cardBadgeTitle', { name: server.credential_name || '' }))}"`
+      : '';
+    const authLinkIcon = hasSharedCredential
+      ? '<span class="material-symbols-outlined text-[var(--accent)]" style="font-size: 11px;" aria-hidden="true">link</span>'
+      : '';
+
     return `
       <div class="server-card p-5 relative group${animate ? ' server-card--enter' : ''}" id="card-${server.id}"${animate ? ` style="--stagger-index: ${index}"` : ''}>
         <div class="absolute top-0 left-0 w-full h-[2px] bg-gradient-to-r from-transparent via-[var(--border-strong)] to-transparent group-hover:via-[var(--accent)] transition-all duration-300"></div>
@@ -812,9 +905,10 @@ export class ServerList {
           </div>
           <div class="flex items-center gap-1.5 shrink-0">
             ${tunnelBadge}
-            <span class="shrink-0 text-[10px] font-bold tracking-[0.1em] text-muted border border-dim px-2 py-0.5 flex items-center gap-1">
+            <span class="shrink-0 text-[10px] font-bold tracking-[0.1em] text-muted border border-dim px-2 py-0.5 flex items-center gap-1"${authBadgeTitle}>
               <span class="material-symbols-outlined" style="font-size: 12px;">${authIcon}</span>
               ${authLabel}
+              ${authLinkIcon}
             </span>
           </div>
         </div>
@@ -1013,16 +1107,55 @@ export class ServerList {
     document.getElementById('server-kind-windows')?.setAttribute('aria-pressed', String(kind === 'rdp'));
     const fields = document.querySelector<HTMLElement>('#server-modal .server-modal-fields');
     if (fields) fields.scrollTop = 0;
-    this.syncRdpSubmit();
+    this.syncModalSubmit();
     if (!focus) return;
     if (kind === 'rdp') this.rdp?.focus();
     else document.getElementById('server-name')?.focus({ preventScroll: true });
   }
 
-  private syncRdpSubmit(): void {
-    if (this.disposed || this.modalKind !== 'rdp' || !this.rdp) return;
+  private sshFormSnapshot(): string {
+    const value = (id: string) => (document.getElementById(id) as HTMLInputElement | null)?.value ?? '';
+    const tunnel = this.modalTransportMode === 'cf_tunnel';
+    const jump = tunnel ? '' : value('server-jump-host');
+    const mode = this.modalAuthMode;
+    const credentialId =
+      mode === 'password' || mode === 'key' ? this.modalSelectedCredentialId : null;
+    // Compare the effective draft, not hidden fields or the previous secret's placeholder.
+    // Secret replacements count as a change without retaining their contents in the baseline.
+    return JSON.stringify({
+      name: value('server-name').trim(),
+      host: value('server-host').trim(),
+      port: tunnel ? null : parsePort(value('server-port')),
+      username: value('server-username').trim(),
+      tags: normalizeTagsInput(value('server-tags')),
+      region: jump ? '' : value('server-region'),
+      transport: this.modalTransportMode,
+      jump,
+      mode,
+      credentialId,
+      team: mode === 'cf_ca' ? value('server-cf-ca-team').trim().toLowerCase() : '',
+      clientId: tunnel ? value('server-cf-client-id').trim() : '',
+      replaceSecret: tunnel && (!!value('server-cf-client-secret').trim() || this.clearCfAccessClientSecret),
+      replaceLogin:
+        credentialId === null &&
+        (mode === 'key'
+          ? value('server-private-key') !== ''
+          : mode === 'password' &&
+            (value('server-password') !== '' ||
+              document.querySelector<HTMLInputElement>('#server-empty-password')?.checked === true)),
+    });
+  }
+
+  private hasSshChanges(): boolean {
+    return this.savedSshForm === null || this.sshFormSnapshot() !== this.savedSshForm;
+  }
+
+  private syncModalSubmit(): void {
+    if (this.disposed) return;
     const submit = document.querySelector<HTMLButtonElement>('#server-submit-btn');
-    if (submit) submit.disabled = this.rdpSaving || !this.rdp.canSubmit;
+    if (submit) submit.disabled = this.modalKind === 'rdp'
+      ? this.rdpSaving || !this.rdp?.canSubmit
+      : this.sshSaving || !this.hasSshChanges();
   }
 
   private async saveRdp(): Promise<void> {
@@ -1031,8 +1164,11 @@ export class ServerList {
     const generation = this.modalGeneration;
     this.rdpSaving = submit.disabled = true;
     try {
-      await this.rdp.save();
-      if (generation === this.modalGeneration) this.hideModal();
+      const saved = await this.rdp.save();
+      if (!this.disposed && generation === this.modalGeneration) {
+        this.hideModal();
+        if (saved.revision === 1) this.rdpConnector?.open(saved);
+      }
       await this.fetchRdpProfiles();
     } catch (error) {
       if (!this.disposed && generation === this.modalGeneration) {
@@ -1041,7 +1177,7 @@ export class ServerList {
     } finally {
       if (generation === this.modalGeneration) {
         this.rdpSaving = false;
-        this.syncRdpSubmit();
+        this.syncModalSubmit();
       }
     }
   }
@@ -1051,12 +1187,19 @@ export class ServerList {
   showModal(mode: 'add' | 'edit' | 'clone', server?: ServerConfig): void {
     if (this.disposed) return;
     this.modalGeneration++;
-    this.rdpSaving = false;
+    this.rdpSaving = this.sshSaving = false;
+    this.savedSshForm = null;
     this.rdp?.reset();
     this.setModalKind('ssh', false);
     document.getElementById('server-kind-switch')?.classList.toggle('hidden', !this.rdp || mode !== 'add');
     this.editingServerId = mode === 'edit' && server ? server.id : null;
     this.editingOriginalAuthMethod = mode === 'edit' && server ? server.auth_method : null;
+    this.editingOriginalCredentialId =
+      mode === 'edit' && server ? (server.credential_id ?? null) : null;
+    this.modalSelectedCredentialId =
+      (mode === 'edit' || mode === 'clone') && server ? (server.credential_id ?? null) : null;
+    this.modalFallbackCredentialName =
+      (mode === 'edit' || mode === 'clone') && server ? (server.credential_name ?? null) : null;
     this.editingOriginalCfTeam =
       mode === 'edit' && server?.cf_ssh_ca_team ? server.cf_ssh_ca_team : null;
 
@@ -1064,7 +1207,6 @@ export class ServerList {
     const title = document.getElementById('modal-title');
     const submitBtn = document.getElementById('server-submit-btn');
     if (!modal || !title || !submitBtn) return;
-    (submitBtn as HTMLButtonElement).disabled = false;
     (document.getElementById('server-empty-password') as HTMLInputElement).checked = false;
 
     const titleKey = mode === 'add' ? 'server.add' : mode === 'clone' ? 'server.cloneTitle' : 'server.edit';
@@ -1187,6 +1329,8 @@ export class ServerList {
     }
 
     this.updateRegionControls();
+    if (this.editingServerId !== null) this.savedSshForm = this.sshFormSnapshot();
+    this.syncModalSubmit();
 
     modal.classList.remove('hidden');
     modal.classList.add('flex');
@@ -1196,6 +1340,8 @@ export class ServerList {
     // Focus synchronously once visible: a delayed callback can steal focus from a
     // field the user has already started editing, or from a newer dialog.
     (document.getElementById('server-name') as HTMLInputElement)?.focus({ preventScroll: true });
+
+    void this.loadCredentialsForModal(this.modalGeneration);
   }
 
   hideModal(): void {
@@ -1203,7 +1349,8 @@ export class ServerList {
     this.resetKeyPicker?.();
     const key = document.querySelector<HTMLTextAreaElement>('#server-private-key');
     if (key) key.value = '';
-    this.rdpSaving = false;
+    this.rdpSaving = this.sshSaving = false;
+    this.savedSshForm = null;
     this.rdp?.reset();
     const modal = document.getElementById('server-modal');
     if (modal) {
@@ -1212,6 +1359,9 @@ export class ServerList {
     }
     this.editingServerId = null;
     this.editingOriginalAuthMethod = null;
+    this.editingOriginalCredentialId = null;
+    this.modalSelectedCredentialId = null;
+    this.modalFallbackCredentialName = null;
   }
 
   private setModalTransportMode(mode: 'direct' | 'cf_tunnel'): void {
@@ -1253,6 +1403,7 @@ export class ServerList {
     hostField?.classList.toggle('ssh-host-field-wide', isTunnel);
 
     this.updateRegionControls();
+    this.syncModalSubmit();
   }
 
   private setCfAccessFieldsOpen(open: boolean): void {
@@ -1282,12 +1433,26 @@ export class ServerList {
     if (clearBtn) {
       clearBtn.classList.add('hidden');
     }
+    this.syncModalSubmit();
   }
 
   private setModalAuthMode(mode: 'password' | 'key' | 'none' | 'cf_ca'): void {
     if (mode === 'cf_ca' && !this.cfSshCaEnabled) return;
     this.resetKeyPicker?.();
+    const prevMode = this.modalAuthMode;
     this.modalAuthMode = mode;
+    if (mode !== 'password' && mode !== 'key') {
+      this.modalSelectedCredentialId = null;
+    } else if (prevMode !== mode && this.modalSelectedCredentialId !== null) {
+      const targetKind: CredentialKind = mode === 'key' ? 'publickey' : 'password';
+      const selected = this.credentials.find((c) => c.id === this.modalSelectedCredentialId);
+      if (selected && selected.kind !== targetKind) {
+        this.modalSelectedCredentialId = null;
+      } else if (!selected && this.editingOriginalAuthMethod && this.editingOriginalAuthMethod !== targetKind) {
+        this.modalSelectedCredentialId = null;
+      }
+    }
+
     for (const value of ['password', 'key', 'none', 'cf_ca'] as const) {
       const tabId = value === 'cf_ca' ? 'modal-auth-tab-cf-ca' : `modal-auth-tab-${value}`;
       const sectionId = value === 'cf_ca' ? 'modal-cf-ca-section' : `modal-${value}-section`;
@@ -1297,18 +1462,152 @@ export class ServerList {
       tab?.setAttribute('aria-pressed', String(mode === value));
       if (section) section.style.display = mode === value ? '' : 'none';
     }
-    const editingPassword =
+    this.populateCredentialSourceSelect();
+    this.syncCredentialSourceUI();
+    this.syncModalSubmit();
+  }
+
+  private populateCredentialSourceSelect(): void {
+    const wrapper = document.getElementById('server-credential-source-section');
+    const select = document.getElementById('server-credential-source') as HTMLSelectElement | null;
+    if (!wrapper || !select) return;
+
+    const supportsLibrary = this.modalAuthMode === 'password' || this.modalAuthMode === 'key';
+    wrapper.classList.toggle('hidden', !supportsLibrary);
+    if (!supportsLibrary) return;
+
+    const targetKind: CredentialKind = this.modalAuthMode === 'key' ? 'publickey' : 'password';
+    const matching = this.credentials.filter((item) => item.kind === targetKind);
+
+    select.innerHTML = '';
+    const inlineOpt = document.createElement('option');
+    inlineOpt.value = '';
+    inlineOpt.textContent = t('credentials.sourceInline');
+    select.appendChild(inlineOpt);
+
+    let hasSelected = false;
+    for (const item of matching) {
+      const opt = document.createElement('option');
+      opt.value = String(item.id);
+      const meta =
+        item.kind === 'publickey' && item.key_type
+          ? ` (${formatKeyTypeLabel(item.key_type)}${item.key_fingerprint ? ` · ${shortKeyFingerprint(item.key_fingerprint)}` : ''})`
+          : '';
+      opt.textContent = `${item.name}${meta}`;
+      select.appendChild(opt);
+      if (item.id === this.modalSelectedCredentialId) hasSelected = true;
+    }
+
+    if (this.modalSelectedCredentialId !== null && !hasSelected) {
+      const fallback = document.createElement('option');
+      fallback.value = String(this.modalSelectedCredentialId);
+      fallback.textContent =
+        this.modalFallbackCredentialName || `#${this.modalSelectedCredentialId}`;
+      select.appendChild(fallback);
+    }
+
+    select.value = this.modalSelectedCredentialId !== null ? String(this.modalSelectedCredentialId) : '';
+  }
+
+  private syncCredentialSourceUI(): void {
+    const mode = this.modalAuthMode;
+    const supportsLibrary = mode === 'password' || mode === 'key';
+    const usingLibrary = supportsLibrary && this.modalSelectedCredentialId !== null;
+
+    const refCard = document.getElementById('server-credential-ref-card');
+    const pwdSection = document.getElementById('modal-password-section');
+    const keySection = document.getElementById('modal-key-section');
+
+    if (refCard) refCard.classList.toggle('hidden', !usingLibrary);
+    if (pwdSection) pwdSection.style.display = mode === 'password' && !usingLibrary ? '' : 'none';
+    if (keySection) keySection.style.display = mode === 'key' && !usingLibrary ? '' : 'none';
+
+    if (usingLibrary) {
+      const selected = this.credentials.find((item) => item.id === this.modalSelectedCredentialId);
+      const nameEl = document.getElementById('server-credential-ref-name');
+      const metaEl = document.getElementById('server-credential-ref-meta');
+      if (nameEl) {
+        nameEl.textContent =
+          selected?.name ??
+          this.modalFallbackCredentialName ??
+          `#${this.modalSelectedCredentialId}`;
+      }
+      if (metaEl) {
+        if (selected?.kind === 'publickey') {
+          const parts = [
+            formatKeyTypeLabel(selected.key_type),
+            shortKeyFingerprint(selected.key_fingerprint),
+          ].filter(Boolean);
+          metaEl.textContent = parts.join(' · ');
+        } else {
+          metaEl.textContent = mode === 'key' ? 'KEY' : 'PWD';
+        }
+      }
+    }
+
+    const editingInlinePassword =
       mode === 'password' &&
+      !usingLibrary &&
       this.editingServerId !== null &&
-      this.editingOriginalAuthMethod === 'password';
+      this.editingOriginalAuthMethod === 'password' &&
+      this.editingOriginalCredentialId === null;
     const emptyPassword = document.getElementById('server-empty-password') as HTMLInputElement;
     document.getElementById('server-empty-password-option')!
-      .classList.toggle('hidden', !editingPassword);
+      .classList.toggle('hidden', !editingInlinePassword);
     const password = document.getElementById('server-password') as HTMLInputElement;
-    password.disabled = editingPassword && emptyPassword.checked;
-    document.getElementById('server-password-hint')!.classList.toggle('hidden', !editingPassword);
-    if (editingPassword) password.setAttribute('aria-describedby', 'server-password-hint');
+    password.disabled = editingInlinePassword && emptyPassword.checked;
+    document.getElementById('server-password-hint')!.classList.toggle('hidden', !editingInlinePassword);
+    if (editingInlinePassword) password.setAttribute('aria-describedby', 'server-password-hint');
     else password.removeAttribute('aria-describedby');
+  }
+
+  private async loadCredentialsForModal(generation: number): Promise<void> {
+    try {
+      const items = await this.credentialManager.fetchCredentials(this.modalEvents.signal);
+      if (this.disposed || generation !== this.modalGeneration) return;
+      this.credentials = items;
+      this.populateCredentialSourceSelect();
+      this.syncCredentialSourceUI();
+    } catch {
+      /* 凭据库拉取失败不阻断服务器表单独立凭据编辑 */
+    }
+  }
+
+  private handleCredentialsChanged(items: CredentialSummary[], createdId?: number): void {
+    if (this.disposed) return;
+    this.credentials = items;
+    const modal = document.getElementById('server-modal');
+    const modalOpen = Boolean(modal && !modal.classList.contains('hidden') && this.modalKind === 'ssh');
+    if (modalOpen) {
+      if (createdId !== undefined && (this.modalAuthMode === 'password' || this.modalAuthMode === 'key')) {
+        const created = items.find((item) => item.id === createdId);
+        const expectedKind: CredentialKind = this.modalAuthMode === 'key' ? 'publickey' : 'password';
+        if (created && created.kind === expectedKind) {
+          this.modalSelectedCredentialId = created.id;
+        }
+      } else if (
+        this.modalSelectedCredentialId !== null &&
+        !items.some((item) => item.id === this.modalSelectedCredentialId)
+      ) {
+        this.modalSelectedCredentialId = null;
+      }
+      this.populateCredentialSourceSelect();
+      this.syncCredentialSourceUI();
+      this.syncModalSubmit();
+    }
+    void this.fetchList('ssh');
+  }
+
+  private applySearchFilter(query: string): void {
+    if (this.disposed) return;
+    this.searchQuery = query;
+    this.currentPage = 1;
+    const searchInput = document.getElementById('server-search') as HTMLInputElement | null;
+    if (searchInput) {
+      searchInput.value = query;
+      searchInput.focus();
+    }
+    this.renderServerGrid();
   }
 
   private getJumpPath(server: ServerConfig): string[] {
@@ -1407,7 +1706,7 @@ export class ServerList {
   private async handleSubmit(): Promise<void> {
     const generation = this.modalGeneration;
     const editingServerId = this.editingServerId;
-    if ((document.getElementById('server-submit-btn') as HTMLButtonElement).disabled) return;
+    if (this.sshSaving || !this.hasSshChanges()) return;
     const name = (document.getElementById('server-name') as HTMLInputElement).value.trim();
     const host = (document.getElementById('server-host') as HTMLInputElement).value.trim();
     const portInput = document.getElementById('server-port') as HTMLInputElement;
@@ -1470,23 +1769,35 @@ export class ServerList {
       this.modalAuthMode === 'key' || this.modalAuthMode === 'cf_ca'
         ? 'publickey'
         : this.modalAuthMode;
+    const selectedCredentialId =
+      (this.modalAuthMode === 'password' || this.modalAuthMode === 'key') && !isCfCa
+        ? this.modalSelectedCredentialId
+        : null;
+    const detachedFromLibrary =
+      this.editingServerId !== null &&
+      this.editingOriginalCredentialId !== null &&
+      selectedCredentialId === null;
     const useEmptyPassword =
+      selectedCredentialId === null &&
       authMethod === 'password' &&
       (document.getElementById('server-empty-password') as HTMLInputElement).checked;
     let credential =
-      authMethod === 'none' || useEmptyPassword || isCfCa
+      selectedCredentialId !== null || authMethod === 'none' || useEmptyPassword || isCfCa
         ? ''
-        : authMethod === 'publickey' ? privateKey : password;
+        : authMethod === 'publickey'
+          ? privateKey
+          : password;
     const authMethodChanged =
       this.editingServerId !== null &&
       this.editingOriginalAuthMethod !== null &&
       authMethod !== this.editingOriginalAuthMethod;
 
-    // 只有非 CF CA 的常规私钥模式必须非空；编辑已有密码时留空仍保留原值，除非明确勾选设为空密码。
+    // 只有非 CF CA、未引用凭据库的常规私钥模式必须非空；编辑已有独立密码时留空仍保留原值。
     if (
+      selectedCredentialId === null &&
       authMethod === 'publickey' &&
       !isCfCa &&
-      (!this.editingServerId || authMethodChanged) &&
+      (!this.editingServerId || authMethodChanged || detachedFromLibrary) &&
       !credential
     ) {
       notify(
@@ -1519,14 +1830,14 @@ export class ServerList {
     }
 
     const submitBtn = document.getElementById('server-submit-btn') as HTMLButtonElement;
-    submitBtn.disabled = true;
+    this.sshSaving = submitBtn.disabled = true;
     submitBtn.innerHTML = `
       <span class="material-symbols-outlined animate-spin" style="font-size: 18px;">progress_activity</span>
       ${t('server.saving')}
     `;
 
     try {
-      if (authMethod === 'publickey' && credential) {
+      if (selectedCredentialId === null && authMethod === 'publickey' && credential) {
         const prepared = await preparePrivateKey(credential, true);
         if (!prepared || generation !== this.modalGeneration || this.modalAuthMode !== 'key' ||
             (document.getElementById('server-host') as HTMLInputElement).value.trim() !== host ||
@@ -1549,15 +1860,24 @@ export class ServerList {
         !this.cfSshCaEnabled &&
         Boolean(this.editingOriginalCfTeam) &&
         authMethod === 'publickey' &&
-        !authMethodChanged;
+        !authMethodChanged &&
+        selectedCredentialId === null;
       if (!preserveHiddenCfCa) {
         body.cf_ssh_ca_team = isCfCa ? cfSshCaTeam : null;
       }
-      if (
-        credential ||
-        (authMethod === 'password' && (!this.editingServerId || authMethodChanged || useEmptyPassword))
-      ) {
-        body.credential = credential;
+      if (selectedCredentialId !== null) {
+        body.credential_id = selectedCredentialId;
+      } else {
+        if (detachedFromLibrary) {
+          body.credential_id = null;
+        }
+        if (
+          credential ||
+          (authMethod === 'password' &&
+            (!this.editingServerId || authMethodChanged || useEmptyPassword || detachedFromLibrary))
+        ) {
+          body.credential = credential;
+        }
       }
 
       if (isTunnel && cleanTunnelHost) {
@@ -1601,6 +1921,10 @@ export class ServerList {
       }
 
       const responseData = await readApiJson<ServerSaveResponse>(res, 'api.requestFailed');
+      if (generation !== this.modalGeneration || this.disposed) {
+        if (!this.disposed) await this.fetchServers();
+        return;
+      }
       const debugLines = Array.isArray(responseData._debug)
         ? responseData._debug.filter((line): line is string => typeof line === 'string')
         : null;
@@ -1646,14 +1970,17 @@ export class ServerList {
       this.hideModal();
       await this.fetchServers();
     } catch (e) {
-      notify(e instanceof Error ? e.message : String(e), {
-        title: t('feedback.danger'),
-        variant: 'danger',
-      });
+      if (generation === this.modalGeneration && !this.disposed) {
+        notify(e instanceof Error ? e.message : String(e), {
+          title: t('feedback.danger'),
+          variant: 'danger',
+        });
+      }
     } finally {
       // An old unlock/save must never mutate a subsequently opened editor's controls.
       if (generation === this.modalGeneration) {
-        submitBtn.disabled = false;
+        this.sshSaving = false;
+        this.syncModalSubmit();
         submitBtn.innerHTML = `
           <span class="material-symbols-outlined" style="font-size: 18px;">save</span>
           ${this.editingServerId ? t('server.update') : t('server.save')}

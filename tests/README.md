@@ -45,7 +45,21 @@ tests/
 └── README.md
 ```
 
-`tests/ssh/fixtures/` 中的私钥只用于公开的协议测试，不得用于生产服务器或真实账号。
+`tests/ssh/fixtures/` 中的私钥只用于公开的协议测试，不得用于生产服务器或真实账号。RDP 的 `tests/fixtures/rdp-nla-server-nego.hex` 是[固定 FreeRDP 版本的公开 `TEST_NTLM_CHALLENGE`](https://github.com/FreeRDP/FreeRDP/blob/65bcca1913a28cbdd7eb913599f692bd2b707991/winpr/libwinpr/sspi/test/TestSspiNTLM.c) 封装的测试消息，不是 Windows 抓包。`rdp-native-input.spec.ts` 的默认测试仅在内存 TLS 对端使用它与合成登录，固定公开挑战的绑定请求只计字节数（旧产物 497、修正后 489），不解析认证令牌。字节数不能替代独立认证验证。
+
+### RDP CredSSP 独立对照
+
+维护者可在 macOS/Linux 的单独 Python 虚拟环境中，显式启用 [`pyspnego`](https://github.com/jborean93/pyspnego/tree/v0.12.4) 作为独立 CredSSP v6 接收端。默认构建、部署、测试不装 Python 包。已安装 Chromium 的项目中运行：
+
+```sh
+ref_dir=$(mktemp -d)
+python3.11 -m venv "$ref_dir/venv"
+"$ref_dir/venv/bin/python" -m pip install --only-binary=:all: 'pyspnego==0.12.4'
+CLOUDSSH_TEST_CREDSSP_PYTHON="$ref_dir/venv/bin/python" pnpm exec playwright test \
+  --project=chromium --grep 'independent CredSSP binding' tests/e2e/rdp-native-input.spec.ts
+```
+
+`tests/fixtures/rdp-credssp-reference.py` 只经有界进程管道和 TLS MemoryBIO 接受固定假账号；RDP 不监听 TCP，不连接 Windows，不收集令牌或回显异常。测试仍用随包 WASM 和已保存的测试证书指纹。TLS 1.2/1.3 由测试接收端选择，互验后客户端须到达 `MCS_CREATE_RESPONSE`；另测错密码被拒绝。参考端在给出绑定回复／拒绝后即退出，不读取或解密随后的委托凭据。这里不验证 Windows 会话/桌面或真实中继，结束后可删除上述临时环境。
 Go 工作区（`go.work` / `go.work.sum`）与网关模块统一位于 `tests/interop/`，用途与运行方式见 [互操作测试说明](./interop/README.md)。
 
 ## 运行命令
@@ -86,7 +100,7 @@ pnpm run verify
 - 自动 fixture 在每个浏览器 context 上安装基础 GET Mock：`/api/config`、`/api/auth/me`（默认匿名）、`/api/user/theme`（空主题库）、`/api/user/mobile-shortcuts` 和 `/api/version`（无更新）。不再依赖手动调用 helper；popup/同 context 新页面同样受保护，Service Worker 禁用以免绕过路由。
 - 业务接口与所有 PUT/POST/DELETE 必须在触发交互前显式 Mock，并核对请求方法、路径/参数、载荷和结果。页面级 `page.route()` 优先于 context 默认值；不处理的方法应 `route.fallback()`，不能统一返回成功。
 - 未声明的 API 会被中止并记录。即使应用 `catch` 后继续运行，fixture 清理阶段仍令测试失败，报告中附 `unmocked-api-requests`，只记录方法和路径，不记录查询值/正文/凭据。手工创建独立 context 时应调用 `installApiMocks()` 并在关闭后检查其守卫。
-- Playwright 始终启动全新 `--mode e2e --strictPort` Vite，不复用普通开发服务器；4173 被占用时明确失败，不漂移端口。E2E 不运行 8787 后端；漏到服务器的 `/api` 请求返回带标记的 **501 JSON**，而不是 SPA 的 **200 HTML**，页面 `route.continue()` 的绕过也会被守卫识别。普通开发仍保留 Worker 代理。
+- Playwright 始终启动全新 `--mode e2e --strictPort` Vite，不复用普通开发服务器；默认 4173 被占用时明确失败，不自动换端口。可显式设置 `CLOUDSSH_E2E_PORT=44173 pnpm run test:e2e` 选择同一回环测试源（仅本地测试，不是部署变量）。E2E 不运行 8787 后端；漏到服务器的 `/api` 请求返回带标记的 **501 JSON**，而不是 SPA 的 **200 HTML**，页面 `route.continue()` 的绕过也会被守卫识别。普通开发仍保留 Worker 代理。
 - E2E 验证不能只查控制台是否有 `ECONNREFUSED`：须确认测试退出码、守卫检查和完整 stdout/stderr。常规耗时比较须保持机器、浏览器项目、worker 数和重试设置一致；评估并发变更时仅改变 worker 数，并分别保留报告。
 
 ## 首屏加载与强制登录回归
@@ -97,7 +111,8 @@ pnpm run verify
 
 ## E2E CI 并发与报告
 
-- `deploy.yml` 的 `test` push、目标为 `test` 的 PR 及 `test` 手动执行默认完整验证；只有 push 部署测试环境。`main` PR / push / 手动执行先核对当前 Git tree（PR 的待合并树）与本仓库最近 30 条成功 `test` push；仅在同一尝试的全量验证和测试部署成功时放行，成功 Summary 链接相应的运行尝试。同仓库 `test → main` PR 还可等待同一头提交的有效 `test` push（待合并树须一致；含排队最多 60 分钟，未找到运行只等 90 秒）；失败或缩减档位不会放行。`main` push 和手动核验不等待。只有通过核验的 `main` push 会构建及部署生产，不安装浏览器、不重跑测试。PR 和手动验证不注入 Cloudflare Secrets，不使用 `pull_request_target`。
+- `deploy.yml` 的 `test` push、目标为 `test` 的 PR 及 `test` 手动执行默认完整验证；只有 push 部署测试环境。`main` PR / push / 手动执行先核对当前 Git tree（PR 的待合并树）与本仓库最近 30 条成功 `test` push；仅在同一尝试的全量验证和测试部署成功时放行，成功 Summary 链接相应的运行尝试。同仓库 `test → main` PR 还可等待同一头提交的有效 `test` push（待合并树须一致；含排队最多 60 分钟，未找到运行只等 90 秒）；失败或缩减档位不会放行。`main` push 和手动核验不等待运行结束。已成功运行的步骤详情若暂未同步，只按 2/4/8/12 秒退避重读同一运行尝试；明确失败或跳过不重读，证据最终不齐不放行。只有通过核验的 `main` push 会构建及部署生产，不安装浏览器、不重跑测试。PR 和手动验证不注入 Cloudflare Secrets，不使用 `pull_request_target`。
+- `main` push 的生产部署成功后，独立的 `Align test with deployed main` 在最多 3 分钟内核对已合并的同仓库发布 PR、证明的 test SHA、两份 Git tree 与远端分支，仅用原生 `GITHUB_TOKEN` 和绑定原 SHA 的租约对齐 `test`。已对齐则不写；若有新开发提交、分支删除或无法确认来源，不会无条件强推。同步不是测试或生产部署凭据，也不会触发新的 GitHub Actions push 工作流。`ci-sync-released-test.test.ts` 用本地裸仓库和浅克隆覆盖 Squash、重跑与读写间的抢先提交/删除，`workflow-policy.test.ts` 守护 job 权限和触发范围。
 - **仅 `test` 分支的 push** 可在推送命令附带浏览器档位，不需要配置仓库变量。先提交改动，从运行 Summary 确认实际档位：
 
   | 推送命令 | 浏览器验证 |
@@ -188,6 +203,19 @@ CI=true pnpm exec playwright test --workers=2
 - 构建可复现性、xterm 生产构建兼容和原生弹窗禁用
 - `workflow-policy.test.ts`：源码级检查所有非同步工作流的每个 job 均有维护者仓库 owner 限制（在分配 runner 前跳过 Fork CI），并保留 Fork 的免变量手动同步与显式开启的定时同步
 
+### WebRTC RDP 连接器（显式运行）
+
+`pnpm run build:frontend && node scripts/test-rdp-peer.mjs`（可加 `--webkit` / `--native` / `--tunnel` / `--blocked-ice`）在回环连接真实浏览器、workerd 签名 DO/UserDBDO 和 Pion。覆盖专用 ZIP 可解压且 EXE 不变、零 Secret 自动绑定、第一次证书指纹、2 MiB 流控、换浏览器/进程重启、续租/编辑撤销、凭据响应没有明文和故障回退换密钥只启动一次客户端，以及所选线路延迟标签。实测浏览器 ICE，另给一个通道 pong 加 750ms 以验证峰值仍可查但不冒充线路 RTT；不推断公网提速。`rdp-peer-latency.test.ts` 验证已选 pair、STUN 新鲜度与迟到统计，`rdp-devices.spec.ts` 验证单行工具栏与无重排详情；`--tunnel` 验证 RTC 初始化不支持时使用已保存的隧道中继（默认公网 TCP；均不对外拨号）。`--blocked-ice` 保留真实 SDP 信令，将候选指向不响应的回环 UDP，覆盖 ICE `checking` 直到应用截止和一次性回退；`--native` 检查随包 FreeRDP 首个协商包。TCP 对端不是真实 Windows；独立 Windows CI 另跑 DPAPI/ACL 与 LocalService SCM 测试。依赖和真机步骤见 [连接器说明](../docs/rdp-peer.md)。
+
+发送队列对照（不需真实 Windows，不改本机网络规则）：
+
+```bash
+cd tools/rdp-peer
+CLOUDSSH_RDP_LATENCY_TEST=1 GOWORK=off go test -mod=readonly -run '^TestLimitedDesktopInteraction$' -count=3 -v
+```
+
+Pion 走本机限速 UDP，测试 4 Mbit/s / 70 ms 和 40 Mbit/s / 28 ms 两组配置。在 2 MiB 连续输出期间插入模拟按键，验证字节完整、顺序不变，比较回显耗时、按键到达连接器时的 SCTP 待发送与未确认字节，以及传输总耗时。旧策略保留整窗，新策略限制读入队列；不以真实 Windows、画面绘制或任意公网承诺解读这些数字。默认 Go/CI 运行软上限的确定性用例，耗时对照显式开启。
+
 ### 真实 SSH 互操作（显式运行）
 
 `pnpm run test:interop` 在 macOS/Linux 上启动 loopback-only OpenSSH 和独立 Go SSH 网关，
@@ -206,6 +234,7 @@ OpenSSH 覆盖七种裸钥/证书协商、PTY/Shell、exec 与 SFTP；Go 网关�
 - 本地字体（`local-fonts.spec.ts`，Chromium + WebKit 移动端）：开发页、实际 Worker 内联 HTML 与 Pages 编辑器相对路径，全部图标连字、字重与 FILL 图形变化、无 Google Fonts 请求、Worker 无独立字体请求。`build/font-assets.test.ts` 验证缺失/外链/独立字体产物会阻断构建，生产构建测试保护定向强制内联策略。
 - 匿名连接表单 axe 检查
 - 服务器弹窗的基本对话框语义、初始焦点和 Escape 关闭
+- 共用弹窗（`modal-themes.spec.ts`，Chromium + WebKit）：实际打开服务器、AI 设置、MCP 和 Windows 安装窗，逐主题比较面板材质、边框圆角、标题和遮罩，并附赛博朋克截图。`rdp-devices.spec.ts` 验证安装须知默认折叠、测试包警示、等待与上线状态、取消及确认解绑。
 - 服务器表单布局（`server-modal-layout.spec.ts`，Chromium + WebKit）：四个内置主题 × 三种语言的桌面双栏与常见高度免滚动；密码/私钥/none/Cloudflare CA、隧道与展开 Service Token、320/390/768px 窄屏、短窗口固定操作栏与重开滚动复位、自定义最大字号回退；端口为五位数字时预留原生数字控件空间，新增/编辑仍以数字保存且保留 1–65535/整数/必填校验；匿名连接页共用端口布局。
 - 服务器标签筛选、分页与配置快速克隆
 - 多标签操作：双击内联重命名、空值与失焦恢复、右键菜单项与外部点击关闭
@@ -223,7 +252,7 @@ OpenSSH 覆盖七种裸钥/证书协商、PTY/Shell、exec 与 SFTP；Go 网关�
 - `terminal-remote-copy` 在 Chromium / 移动 WebKit 以 WebSocket 输出验证 OSC 52 分帧、第一次直接写入、权限拒绝后重试、无本地操作的输出与切标签/断线隔离；同样覆盖 SGR 鼠标释放、键盘焦点恢复和四个内置主题的重试按钮对比度。模拟剪贴板权限不替代真机验收。
 - 视口与认证聚焦时序（`mobile-terminal.spec.ts` / `auth-challenge.spec.ts`）：视口测试使用受控时钟和页面已有的单一控制器/真实标签，逐帧发送键盘动画尺寸，不用固定真实等待推断初始化完成。`browser-timing.ts` 可暂缓 rAF 而继续推进计时器，覆盖旧 fit 立即取消、首帧前键盘变化、旋转基线重置和迟到聚焦不抢验证码/取消按钮；保留双引擎用例与原 CI 重试/失败门禁。
 - 移动端精细操作（`mobile-selection.spec.ts`、`mobile-sftp.spec.ts`、`mobile-terminal-actions.spec.ts`，Chromium + WebKit）：首列/宽字符选区、端点偏移与命中、跨屏本地滚动及取消、字号本机偏好/行数与列数变化；SFTP显式打开/非连续多选/批量删除、传输离开取消与过期批准；工具栏在四主题、三语和320/390px下比较滚动按钮隐藏前后的左侧截图，覆盖普通/多选状态不透字；每个主题×宽度×语言组合独立运行，保留30s单例预算、真实触摸与逐像素断言，避免Linux WebKit较慢的渲染等待在单例中累计三套场景，工具栏截图附件直接使用已核对的视口矩形而不重复滚动/稳定性等待；移动标签菜单与克隆独立令牌；手动粘贴的长度限制、换行/bracketed paste/trzsz、Shell-ready、切标签和旧socket隔离。`terminal-font-preference.test.ts` 覆盖纯策略、存储异常与范围限制。原生菜单/手柄触感与真实软键盘仍需真机验收，见 [移动端交互说明](../docs/mobile-ux.md)。
-- 移动阅读空间与材质（`mobile-glass.spec.ts`、`mcp.spec.ts`、`agent-responses.spec.ts`，Chromium + WebKit）：手机/平板隐藏四个普通建议但保留任务恢复、桌面建议可用；三语短屏更多菜单MCP紧邻Agent，主题/字号与其他行不压缩重叠，入口仍可打开。玻璃主题覆盖15类表面的320/390/900px与桌面往返、其他主题隔离，以及用户菜单、服务器表单、终端菜单、MCP、确认、SFTP、Agent真实截图；终端菜单正文区在隐藏底层终端前后须逐像素一致（不比较圆角/装饰边缘）。
+- 移动阅读空间与材质（`mobile-glass.spec.ts`、`mcp.spec.ts`、`agent-responses.spec.ts`，Chromium + WebKit）：手机/平板隐藏四个普通建议但保留任务恢复、桌面建议可用；三语短屏更多菜单MCP紧邻Agent，主题/字号与其他行不压缩重叠，入口仍可打开。玻璃主题覆盖16类表面的320/390/900px与桌面往返、其他主题隔离，以及用户菜单、服务器表单、终端菜单、MCP、确认、SFTP、Agent真实截图；终端菜单正文区在隐藏底层终端前后须逐像素一致（不比较圆角/装饰边缘）。
 - tmux 触摸滚轮（`terminal-touch-scroll.spec.ts`，Chromium + WebKit）：VT200/drag/any 与 SGR/旧式二进制/像素编码、双向滚动、原始面板坐标、Ctrl 状态保留、Shell/连接门控、选区优先、取消/模式切换/断连清理与报文数量上限
 - 终端焦点报告（`terminal-focus-report.spec.ts`，Chromium + WebKit）：真实 Ctrl/Alt 按钮与焦点切换、DECSET 1004、Ctrl+B/方向键、bracketed paste、Shell/连接门控及 iOS IME 回退/去重
 - UI 与样式回归：Liquid Glass 下 AI 模型下拉面板与设置面板滚动能力（overflow 简写防回归）、窄视口弹窗横向溢出消除、主题化滚动条兜底与 .no-scrollbar 样式

@@ -5,6 +5,168 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.14.6] - 2026-12-08
+
+### Added
+
+- **SSH 凭据库（Credential Library）**：支持将多台服务器共用的 SSH 私钥（含可选 OpenSSH 用户证书）或密码集中保存至用户级凭据库，沿用现有 `UserDBDO` AES-256-GCM 加密方案且永不向前端回传明文或密文；私钥保存与轮换时提前校验格式并计算算法类型及 `SHA256` 公钥指纹，方便运维核对与一键复制。关联 Issue：[#231](https://github.com/newbietan/CloudSSH/issues/231)。
+- **服务器引用与一键轮换**：添加或编辑服务器时可在「密码」「私钥」模式顶部切换「凭据来源」，二选一引用凭据库条目或保留服务器独立凭据（100% 向后兼容）；克隆引用凭据库的服务器自动保留引用。在凭据库轮换密文前弹出受影响服务器台数确认，保存后立即对普通 SSH、多级跳板机、一次性 SSH 分享、MCP 无头执行及原生移动端直连生效，并同步清理受影响的未消费连接令牌、失效 MCP 连接池及刷新移动端修订号。
+- **引用审计与删除保护**：凭据库列表展示每条凭据被多少台服务器引用，支持展开关联服务器名称并在服务器列表中一键筛选；删除仍被引用的凭据时返回 `409` 拦截并列出占用服务器，避免破坏已有连接配置。
+
+## [2.14.5] - 2026-12-07
+
+### Added
+
+- **管理员绑定与换绑 GitHub 账户**：在保留未绑定时独立密码模式的前提下，管理员使用密码登录后可将本地管理员绑定至指定 GitHub 账户，通过管理员密码或已绑定的 GitHub 账户登录同一份数据；换绑经二次认证与明确确认后仅更新登录映射，不迁移、合并或删除 GitHub 账户数据。绑定/换绑入口与接口仅对管理员密码登录会话开放。关联 Issue：[#228](https://github.com/newbietan/CloudSSH/issues/228)。
+- **SFTP 文件夹与文件混合流式打包下载**：选中单个/多个文件夹、文件夹与文件混选或指向目录的软链接时，工具栏与右键下载自动启用，并将全部选中项流式打包为单个标准 ZIP 2.0（STORE + Bit 3 Data Descriptor + UTF-8）下载，保留目录层级与空目录；纯文件选区保持直接下载。Worker 采用两阶段有界扫描与 O(1) 载荷内存推流（总大小 ≤ 500 MiB、条目 ≤ 5,000、深度 ≤ 32、超时 5 分钟），内置 Zip-Slip 防护、子目录软链接与特殊文件安全跳过、取消清理及分享会话审计。
+
+### Fixed
+
+- **SFTP 范围选择与混合拖放上传**：修复列表范围选择体验并支持文件与文件夹混合拖放上传，保留拖入目录层级与空目录，隔离路径冲突分支并绑定建目录与取消确认。关联 Issue：[#229](https://github.com/newbietan/CloudSSH/issues/229)。
+- **SSH 重连新会话时 AI Agent 上下文丢失**：SSH 会话异常断开并回退新建同标签页会话时，自动将旧面板对话历史、部分流式输出、步骤与草稿交接至新面板，避免清空与错误态误删草稿；首轮继续交互时携带紧凑续接摘要至后端，对齐内联编辑索引并避免自动聚焦覆盖选区。关联 Issue：[#230](https://github.com/newbietan/CloudSSH/issues/230)。
+- **移动端菜单与窄屏 RDP 回归**：修复 768px 触屏液态玻璃菜单泄露与不透明弹窗控件冗余滤镜，修复窄屏 RDP 重排点击竞态。
+
+## [2.14.4] - 2026-12-05
+
+### Fixed
+
+- **OpenCode Go 会话头覆盖范围**：同一官方 HTTPS 来源下，`/inference/go/v1` 和 `/inference/go/openai/v1` 等同结构版本路径均自动发送 `x-opencode-session` 和 CloudSSH `User-Agent`。不改写请求地址、不切换入口，其他服务商不受影响。补齐请求头不代表所有路径都支持 Responses。关联 Issue：[#225](https://github.com/newbietan/CloudSSH/issues/225)。
+
+## [2.14.3] - 2026-12-05
+
+### Added
+
+- **Agent 服务商预设**：在同一个标准 Responses 客户端中集中处理已知服务商的专用请求头。默认请求、运维提示词、SSH/SFTP 工具和数据库保持不变。
+
+### Fixed
+
+- **OpenCode Go 会话头**：在 AI 配置中使用官方基址 `https://opencode.ai/inference/go/openai/v1` 时，自动发送 `x-opencode-session`，不再需要手填请求头。同一对话的多轮、工具续接和重试复用会话标识，其他基址不受影响。详见 [Agent 接入说明](docs/agent-context-memory.md#opencode-go)。关联 Issue：[#225](https://github.com/newbietan/CloudSSH/issues/225)。
+
+## [2.14.2] - 2026-12-04
+
+### Added
+
+- **CloudSSH App v1.0.0 云端 SSH 搜索**：从已配对设备按名称、主机或标签搜索本人完整目录，先筛选再分页，支持按名称或最近连接排序。
+- **移动端最近连接同步**：SSH Shell 就绪后，App 可通过签名请求更新与网页共用的最近成功连接时间。Worker 核对当前账户、设备授权和档案修订后记录时间，沿用现有数据库字段。
+
+### Changed
+
+- **移动端能力声明**：设备账号接口声明目录搜索和连接历史能力，保留旧 App 使用的按 ID 分页及现有配对协议。沿用移动设备绑定的 `v5` 迁移。
+
+### Fixed
+
+- **移动网页终端菜单**：统一标签操作菜单的测量宽度和显示宽度，避免贴近屏幕边缘时在入场动画中越界。
+
+## [2.14.1] - 2026-12-04
+
+### Added
+
+- **WebRTC 直连支持自定义 RDP 监听端口**：连接器按站点授权的端口拨 Windows 本机回环地址，无需公开 RDP 端口。非默认端口需要支持 `port-v1` 的新版 Windows 连接器；旧版在有备用线路时于预检阶段回退中继。详见 [Windows 连接器指南](docs/rdp-peer.md)。
+
+### Changed
+
+- **RDP 端口只填一次**：移除独立的「本机 RDP 端口」输入。WebRTC 复用已保存的公网直连端口，未提供时使用 `3389`；保留同一目标已有的非默认本机端口覆盖。公网 NAT 的内外端口不同时，不自动推断映射。
+
+## [2.14.0] - 2026-12-01
+
+### Added
+
+- **移动设备绑定与管理**：已登录网页可在「移动设备」生成 3 分钟有效的一次性二维码，用 iPhone 扫码并在网页核对六位确认码。支持绑定多台设备、查看绑定记录和单独解除授权，无需在 App 重复登录。
+- **iPhone 云端同步（开发预览）**：可读取当前账号的 SSH 档案、Windows Server 档案和命令片段，并编辑 SSH 名称与标签。已核对指纹的直连密码或 `none` 档案可从手机发起 SSH 与 SFTP；连接不经 Worker 转发。Windows 档案目前只读，不能在 App 打开远程桌面。本机服务器不需要绑定。
+
+### Changed
+
+- **绑定弹窗**：分组展示二维码、确认和设备列表，适配窄屏。仅 iOS/iPadOS 网页显示「在本机打开 CloudSSH」以跳过扫码；桌面浏览器仍使用二维码。
+- **部署范围**：新增 `v5` Durable Object 迁移以保存移动设备授权，不迁移现有账号或服务器档案。HTTPS 实例使用 GitHub 或单管理员密码登录即可启用，无需新增环境变量；站点级 Cloudflare Access 暂不支持。此版本发布的是 CloudSSH 网页与 Worker，不是 iOS App Store 正式版。详见[移动设备绑定指南](docs/mobile-demo.md)。
+
+### Security
+
+- **设备级访问与凭据交付**：设备请求逐次签名并防重放，档案列表不返回连接凭据；仅在连接时为选定目标加密交付。网页解绑会阻止该设备后续访问云端，不影响其他设备、本机档案或已经建立的直连会话。
+
+## [2.13.2] - 2026-11-29
+
+### Added
+
+- **Windows 远程桌面证书原地换信**：设备证书指纹变更时，支持在核对新旧 SHA-256 指纹后原地点击「更新指纹并连接」，不删除设备或断开已有连接器绑定，并关联设备修订推进与受控重连。
+- **Windows 桌面首帧前协议与回程诊断**：在发生激活超时或首帧前断开时保留结束来源和最后观测的 FreeRDP 原生状态；公网直连中继停在 `NLA / PUB_KEY_AUTH` 时展示 CredSSP 绑定写入确认、绑定后入站及原生回复解析状态，并支持在已有租约刷新期间采样中继 TCP 读取与转发进度。关联 Issue：[#201](https://github.com/newbietan/CloudSSH/issues/201)。
+
+### Fixed
+
+- **Windows Server 2025 TLS 1.3 兼容性**：为随包 LibreSSL 4.3.3 的 TLS 1.3 `ClientHello` 补齐 `psk_key_exchange_modes`（`psk_dhe_ke`）扩展，解决部分 Windows Server 2025 在 TLS 1.3 CredSSP `PUB_KEY_AUTH` 阶段静默挂起直至激活超时的问题，仍保持 TLS 1.3 与 NLA 不降级。
+- **Windows 桌面 NTLMv2 客户端响应**：按 MS-NLMP §3.3.2 使用 AV 列表实际写入长度（含结束项 `MsvAvEOL`）加 `Z(4)` 签发 WinPR 客户端 NTLMv2 响应，修复部分主机或参考验证端在 TLS 1.2/1.3 下的 CredSSP 认证兼容性。
+- **公网 TCP 中继服务名与激活时限**：公网直连走 Worker 中继时向 FreeRDP 传入规范主机作为 `/server-name`（正确构造 `TERMSRV/<主机>` 与域名 SNI）；将原生激活与连接预算延长至 `/timeout:45000` 并关闭未编入的 RDP-UDP 多传输宣告（`-multitransport`）。
+
+### Changed
+
+- **文档精简与结构重组**：精简 [README.md](README.md) / [README_en.md](README_en.md) 功能清单与部署说明，将 Windows 远程桌面、Cloudflare 隧道、SSH 跳板、一次性分享、Cloudflare SSH CA 与 AI 助手独立归入「使用指南」，更新架构图与目录树；精简 [RDP 文档](docs/rdp.md) 兼容与诊断说明，并在 [连接器指南](docs/rdp-peer.md) 补充代理 TUN/对称 NAT、云安全组入站 UDP 及站点信令连通性排查指引。
+
+## [2.13.1] - 2026-11-27
+
+### Added
+
+- **MCP 个人密钥轮换**：已配置的账户可在「外部 AI 助手 MCP 设置」中手动轮换。旧密钥立即失效，没有宽限期；服务器权限、Cloudflare Access Service Token 和操作记录不变。轮换后请重新复制配置并更新所有客户端。无须数据库迁移，详见 [MCP 指南](docs/mcp.md)。
+
+### Changed
+
+- **MCP 配置导出**：移除「查看配置」和明文预览，仅在用户明确点击「复制 MCP 配置」时读取凭据。
+- **设置保存状态**：编辑已有设置时，未修改或改回原值都会禁用保存按钮，不发送重复保存请求；新建流程不变。
+- **分享弹窗**：精简链接是临时访问凭证的提示，保留创建前的主机指纹校验。
+
+### Fixed
+
+- **MCP 操作日志筛选栏**：窄屏或放大字号时，「服务器」标签保持完整单行，空间不足时筛选控件换行。
+
+## [2.13.0] - 2026-11-26
+
+### Added
+
+- **Windows WebRTC 直连**：浏览器优先通过目标 Windows 上的连接器访问桌面，Worker 负责授权和信令，不转发直连桌面流量。「连接器」模式无需公网地址或入站 RDP 端口，没有备用中继；已有公网直连和 Cloudflare Tunnel 配置也可启用 WebRTC，不需要迁移。关联 Issue：[#201](https://github.com/newbietan/CloudSSH/issues/201)。
+- **站内下载与自动绑定**：从「WebRTC直连配置」下载设备专用 Windows x64 ZIP，完整解压后运行安装器，服务上线即自动绑定。无需配对码、网页再次确认或配置额外 Worker Secret；正式站提供官方发布的 Windows x64 安装包，Windows 登录密码不进入安装包。详见 [Windows 连接器指南](docs/rdp-peer.md)。
+
+### Changed
+
+- **桌面选路与延迟显示**：「打开桌面」优先 WebRTC；只有在发送 RDP 字节前直连建立失败，才静默切回该设备已配置的公网或隧道中继，不重复发起 Windows 登录。工具栏优先显示 WebRTC 线路 RTT，无近期数据时标明「通道」；中继单独标识。点击可查看通道近期峰值、浏览器待读取峰值和 Windows 上报的 RDP 平均延迟，不拿排队尖峰冒充线路 RTT。
+- **站内弹窗风格统一**：添加服务器、AI 配置、MCP、Windows 引导、认证和编辑等复用同一套主题面板、标题栏与遮罩；保留各主题材质及移动 Liquid Glass 的实底。安装引导只显示当前步骤，时效和校验说明收在「安装须知」，测试包的未签名警示仍直接可见。
+
+### Fixed
+
+- **WebRTC 直连预检**：浏览器和 Windows 连接器支持 Cloudflare STUN 的备用 UDP 53 端口；对等访问受限时仍按配置静默回退。预检失败时可从本地 Console 核对阶段、用时与 ICE 状态，不记录地址、票据或凭据。
+- **WebRTC 交互排队**：Windows 连接器按当前 SCTP 拥塞窗口限制读入发送队列的数据，浏览器更早确认直连已读取的字节。减少弱网下画面突发积压，不改可靠传输、1 MiB 上限、分辨率或中继策略。
+
+### Security
+
+- **Windows 连接凭据**：`connect` 只返回与当前连接和浏览器临时密钥绑定的加密登录封装，不再在响应正文中返回明文用户名、域或密码。选定线路后才在浏览器内存解密供 FreeRDP 使用；旧页面需刷新，既有会话信任和续租协议不变。
+
+## [2.12.6] - 2026-11-25
+
+### Added
+
+- **Windows 远程桌面全屏分辨率**：默认仍为「仅缩放」。支持动态分辨率的 Windows 可在全屏工具栏选「适配全屏」、720p 或 1080p，向远端请求调整实际分辨率；退出全屏后恢复窗口尺寸同步。中继选址策略不变。关联 Issue：[#213](https://github.com/newbietan/CloudSSH/issues/213)。
+
+### Fixed
+
+- **Windows 首次证书确认与连接诊断**：确认期间上游提前断开时，在租约有效且等待未超时的前提下保留弹窗；成功保存信任、且中继确认上游已断开后，才用新票据重连一次，并复核设备修订和证书指纹。分别提示 Windows 登录被拒绝、安全协商失败、首帧前断开及确认超时。关联 Issue：[#216](https://github.com/newbietan/CloudSSH/issues/216)。
+- **MCP 命令执行结果**：区分已知退出码、明确未执行和执行结果未知；为通道拒绝、超时、连接中断及缺少退出状态提供对应诊断，不自动重试结果未知的命令。
+
+### Changed
+
+- **MCP 操作日志**：按本地日期分组，合并相邻的成功执行、读取和列目录，显示次数和最长单次耗时。写入和异常逐条展示，可按服务器、异常状态筛选或展开逐条记录；仍不保存命令、路径和输出。
+
+## [2.12.5] - 2026-11-25
+
+### Added
+
+- **Windows 远程桌面双栈直连**：支持公网 IPv6、域名和 DDNS，以及既有公网 IPv4。域名在每次连接时校验 A/AAAA，双栈可在 TCP 未建立时换地址。DDNS 改址不影响既有登录配置，仍严格核对 Windows 证书；内网设备继续使用 Cloudflare Tunnel。关联 Issue：[#208](https://github.com/newbietan/CloudSSH/issues/208)。
+
+### Fixed
+
+- **SSH 保活兼容性**：修复 MikroTik RouterOS 已回复保活请求却被误判为超时并重连的问题。仅将与本次探针序号匹配的“不支持”回复视为在线，保留真正无响应时的断线保护。关联 Issue：[#211](https://github.com/newbietan/CloudSSH/issues/211)。
+- **发布核验**：测试运行成功但 GitHub Actions 的步骤详情尚未同步时，会限时重查同一次运行。明确失败、取消、跳过或最终缺少验证证据，仍会阻止发布。
+
+### Changed
+
+- **发布后分支同步**：生产部署成功后自动将仍停留在发布候选的 `test` 对齐到 `main`，不再因这次同步重复触发 GitHub Actions 构建。发布期间新增的 `test` 提交会保留；正常开发推送仍完整验证。
+
 ## [2.12.4] - 2026-11-24
 
 ### Added

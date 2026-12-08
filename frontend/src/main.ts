@@ -1,5 +1,6 @@
 import { AIConfigPanel } from './ai-config';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
+import { closeAdminGitHubBinding, consumeAdminGitHubReturn, openAdminGitHubBinding } from './admin-github-binding';
 import { ConnectionForm } from './auth-form';
 import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
@@ -31,6 +32,7 @@ import { requestCloudflareSshCertificate } from './cf-ssh-ca';
 import { notify } from './ui-feedback';
 import { initVersionNotice } from './version-notice';
 import { McpManager } from './mcp-manager';
+import { MobileDevicesManager } from './mobile-devices';
 import { rdpEntryId, RdpWorkspace } from './rdp-workspace';
 import { serverOwnerKey } from './server-removal';
 import { mountAssistantIcons } from './assistant-icons';
@@ -56,6 +58,7 @@ const snippetManager = new SnippetManager({
   onStateChange: () => syncDrawerSegmentedControl(),
 });
 
+const mobileDevicesManager = new MobileDevicesManager();
 const mcpManager = new McpManager(() => {
   if (!isLoggedIn || sharedSessionMode) return null;
   const tab = tabManager?.getActiveTab();
@@ -289,7 +292,14 @@ function deactivateTerminalView(): void {
 }
 
 function showAuthSection(): boolean {
+  closeAdminGitHubBinding();
+  const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement | null;
+  if (bindingButton) {
+    bindingButton.hidden = true;
+    bindingButton.onclick = null;
+  }
   mcpManager.setIdentity(null);
+  mobileDevicesManager.setIdentity(null);
   if (!appConfig) return false;
   if (window.crossOriginIsolated && appConfig.rdpEnabled && location.search !== '?signin') {
     // A signed-out page needs the ordinary non-isolated document for OAuth/Turnstile.
@@ -322,7 +332,14 @@ function showAuthSection(): boolean {
 
 function showUserSpace(user: InitialUser, config: AppConfig): void {
   deactivateTerminalView();
+  const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement;
+  const canManageAdminBinding =
+    user.login_method === 'password' &&
+    (config.adminGitHubBindingEnabled === true || config.authMode === 'password');
+  bindingButton.hidden = !canManageAdminBinding;
+  bindingButton.onclick = canManageAdminBinding ? () => void openAdminGitHubBinding(config) : null;
   mcpManager.setIdentity(serverOwnerKey(user), config.authMode);
+  mobileDevicesManager.setIdentity(config.mobilePairingEnabled === true ? `${serverOwnerKey(user)}:${user.id}` : null);
   const previousGithubId = currentGithubId;
   isLoggedIn = true;
   currentGithubId = user.github_id;
@@ -1104,6 +1121,7 @@ async function init(): Promise<void> {
   if (drawerBar) {
     initTerminalDrawerControl();
   mcpManager.init();
+  mobileDevicesManager.init();
   }
   initMobileDrawerButtons();
 
@@ -1180,6 +1198,7 @@ async function init(): Promise<void> {
         void restoreCloudTheme(initialThemeSelection, themeSelectionRevision);
       } else if (!showAuthSection()) return;
       finishAppLoading();
+      consumeAdminGitHubReturn(state.config, state.user?.login_method === 'password');
     } catch {
       // Unknown configuration/authentication is not permission to show an anonymous form.
       loadingStatus.classList.add('hidden');
