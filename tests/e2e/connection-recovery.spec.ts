@@ -265,6 +265,42 @@ test('手机回到前台后淘汰僵尸连接并为保存服务器刷新令牌',
   expect(recovered.sockets[1].url).toContain('token=42:test-2');
 });
 
+test('保存服务器能完成第五次重连', async ({ page }) => {
+  await page.clock.install();
+  let connectRequests = 0;
+  await page.route('**/api/servers/7/connect', (route) => {
+    connectRequests++;
+    if (connectRequests > 1 && connectRequests < 6) {
+      return route.fulfill({ status: 503, json: { error: 'Unavailable' } });
+    }
+    return route.fulfill({
+      json: { wsUrl: mockSocketURL(`/api/ssh?token=42:test-${connectRequests}`, route.request().url()) },
+    });
+  });
+
+  await page.goto('/?lang=zh-CN');
+  await page.locator('#connect-7').click();
+  const status = page.locator('#term-status');
+  await expect(status).toContainText('已连接');
+  await page.evaluate(async () => {
+    const { getTabManager } = await (window as any).eval("import('/src/main.ts')");
+    getTabManager().getActiveTab().terminal.ws.close(1011);
+  });
+  await expect(status).toContainText('连接中');
+
+  for (const [index, delay] of [2000, 4000, 8000, 16000, 30000].entries()) {
+    await page.clock.fastForward(delay);
+    await expect.poll(() => connectRequests).toBe(index + 2);
+    if (index < 4) {
+      await expect.poll(() => page.evaluate(async () => {
+        const { getTabManager } = await (window as any).eval("import('/src/main.ts')");
+        return getTabManager().getActiveTab().terminal.reconnectAttempts;
+      })).toBe(index + 2);
+    }
+  }
+  await expect(status).toContainText('已连接');
+});
+
 test('主机指纹变更必须明确确认后更新精确路由并刷新保存服务器令牌', async ({ page }) => {
   const oldFingerprint = `SHA256:${'A'.repeat(43)}`;
   const newFingerprint = `SHA256:${'B'.repeat(43)}`;
@@ -283,7 +319,7 @@ test('主机指纹变更必须明确确认后更新精确路由并刷新保存�
     });
   });
   await page.route('**/api/known-hosts', async (route) => {
-    if (route.request().method() === 'POST') {
+    if (route.request().method() === 'PUT') {
       knownHostUpdates.push(route.request().postDataJSON());
       await route.fulfill({
         status: 200,
@@ -354,10 +390,63 @@ test('主机指纹变更必须明确确认后更新精确路由并刷新保存�
         host: routeIdentity,
         port: 22,
         fingerprint: newFingerprint,
+        keyType: 'ssh-ed25519',
+        previousFingerprint: oldFingerprint,
       },
     ]);
   await expect.poll(() => connectRequests).toBe(2);
   await expect(page.locator('#term-status')).toContainText('已连接');
+});
+
+test('旧 RSA 指纹仅在主动重试并验证后补写类型', async ({ page }) => {
+  const fingerprint = `SHA256:${'A'.repeat(43)}`;
+  const host = 'jump:7@bastion.example.com:22|vps.example.com';
+  const requests: unknown[] = [];
+  const updates: unknown[] = [];
+  await page.route('**/api/servers/7/connect', (route) => {
+    const body = route.request().postDataJSON();
+    requests.push(body);
+    return route.fulfill({ json: {
+      wsUrl: mockSocketURL(`/api/ssh?token=42:legacy-${requests.length}`, route.request().url()),
+      verifyLegacyRsa: !!body?.legacyRsaRetry,
+    } });
+  });
+  await page.route('**/api/known-hosts', (route) => {
+    expect(route.request().method()).toBe('PUT');
+    updates.push(route.request().postDataJSON());
+    return route.fulfill({ json: { success: true } });
+  });
+
+  await page.goto('/?lang=zh-CN');
+  await page.locator('#connect-7').click();
+  await expect(page.locator('#term-status')).toContainText('已连接');
+  await page.evaluate(async ({ host, fingerprint }) => {
+    const module = await (window as any).eval("import('/src/main.ts')");
+    const socket = module.getTabManager().getActiveTab().terminal.ws;
+    socket.emitJSON({ type: 'host_key_changed', host, port: 22, displayHost: 'vps.example.com',
+      fingerprint: `SHA256:${'B'.repeat(43)}`, expectedFingerprint: fingerprint,
+      keyType: 'ssh-ed25519', canRetryWithRsa: true });
+    socket.close(1000);
+  }, { host, fingerprint });
+
+  const retry = page.getByRole('button', { name: '用 RSA-SHA2 验证原指纹' });
+  await expect(retry).toBeVisible();
+  expect(requests).toEqual([null]);
+  expect(updates).toEqual([]);
+  await retry.click();
+  await expect.poll(() => requests).toEqual([null, { legacyRsaRetry: { host, port: 22, fingerprint } }]);
+  await expect(page.locator('#term-status')).toContainText('已连接');
+  expect(updates).toEqual([]);
+
+  await page.evaluate(async ({ host, fingerprint }) => {
+    const module = await (window as any).eval("import('/src/main.ts')");
+    module.getTabManager().getActiveTab().terminal.ws.emitJSON({
+      type: 'host_key_type_learned', firstSeen: false, host, port: 22, fingerprint, keyType: 'ssh-rsa',
+    });
+  }, { host, fingerprint });
+  await expect.poll(() => updates).toEqual([
+    { host, port: 22, fingerprint, keyType: 'ssh-rsa', previousFingerprint: fingerprint },
+  ]);
 });
 
 test('认证成功但 Shell 未就绪时不显示在线且拒绝终端输入', async ({ page }) => {

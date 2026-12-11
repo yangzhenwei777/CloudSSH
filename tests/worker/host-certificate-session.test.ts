@@ -77,11 +77,77 @@ async function acceptCertificate(context: ReturnType<typeof createSession>) {
 }
 
 describe('SSHSession host certificate compatibility (#169)', () => {
+  it('keeps using a pinned RSA key when Ed25519 is added, including during rekey (#234)', async () => {
+    const rsa = await createSigningKey('rsa-sha2-512');
+    const fingerprint = await fingerprintHostKey(rsa.blob);
+    const offer = serverOffer(['ssh-ed25519', 'rsa-sha2-256', 'rsa-sha2-512', 'ssh-rsa']);
+    const context = createSession({ expectedFingerprint: fingerprint, expectedHostKeyType: 'ssh-rsa' });
+    await start(context, offer);
+    expect(context.internal.negotiatedHostKeyAlgorithm).toBe('rsa-sha2-512');
+    expect(parseKEXInit(context.internal.kexInitLocal).hostKeyAlgorithms.at(-1)).toBe('ssh-rsa');
+    await context.internal.handleKEXPacket(31, await reply(context, rsa.blob, rsa));
+    expect(messages(context)).toContainEqual(expect.objectContaining({ event: 'host_key_accepted' }));
+
+    await context.internal.handleKEXPacket(21, new Uint8Array([21]));
+    context.internal.state = 'ready';
+    await context.internal.handleServerRekeyInit(offer);
+    expect(context.internal.negotiatedHostKeyAlgorithm).toBe('rsa-sha2-512');
+    await context.internal.handleRekeyPacket(31, await reply(context, rsa.blob, rsa));
+    await context.internal.handleRekeyPacket(21, new Uint8Array([21]));
+    expect(context.internal.acceptedHostKeyFingerprint).toBe(fingerprint);
+    expect(context.ws.close).not.toHaveBeenCalled();
+  });
+
+  it('only learns a legacy type after verifying the same fingerprint; RSA retry never replaces it', async () => {
+    const [rsa, ed] = await Promise.all([createSigningKey('rsa-sha2-256'), createSigningKey()]);
+    const expectedFingerprint = await fingerprintHostKey(rsa.blob);
+    const offer = serverOffer(['ssh-ed25519', 'rsa-sha2-256']);
+    const legacy = createSession({ expectedFingerprint });
+    await start(legacy, offer);
+    await legacy.internal.handleKEXPacket(31, await reply(legacy, ed.blob, ed));
+    expect(messages(legacy)).toContainEqual(expect.objectContaining({
+      type: 'host_key_changed', canRetryWithRsa: true,
+    }));
+    expect(legacy.ws.close).toHaveBeenCalledWith(1000);
+
+    for (const pin of [expectedFingerprint, await fingerprintHostKey(ed.blob)]) {
+      const retry = createSession({ expectedFingerprint: pin, verifyLegacyRsa: true });
+      await start(retry, offer);
+      const algorithms = parseKEXInit(retry.internal.kexInitLocal).hostKeyAlgorithms;
+      expect(algorithms).not.toContain('ssh-rsa');
+      expect(algorithms).not.toContain('ssh-ed25519');
+      expect(retry.internal.negotiatedHostKeyAlgorithm).toBe('rsa-sha2-256');
+      await retry.internal.handleKEXPacket(31, await reply(retry, rsa.blob, rsa));
+      expect(messages(retry).some(message => message.type === 'host_key_changed' || message.type === 'host_key_verified')).toBe(false);
+      if (pin === expectedFingerprint) {
+        expect(messages(retry)).toContainEqual(expect.objectContaining({
+          type: 'host_key_type_learned', firstSeen: false, fingerprint: pin, keyType: 'ssh-rsa',
+        }));
+      } else {
+        expect(messages(retry).some(message => message.type === 'host_key_type_learned')).toBe(false);
+        expect(retry.ws.close).toHaveBeenCalledWith(1000);
+      }
+    }
+  });
+
+  it.each(['ssh-ed25519', 'rsa-sha2-256'])('blocks a different key even with an RSA pin (%s)', async (algorithm) => {
+    const expectedFingerprint = await fingerprintHostKey((await createSigningKey('rsa-sha2-256')).blob);
+    const key = await createSigningKey(algorithm);
+    const context = createSession({ expectedFingerprint, expectedHostKeyType: 'ssh-rsa' });
+    await start(context, serverOffer([algorithm]));
+    await context.internal.handleKEXPacket(31, await reply(context, key.blob, key));
+    expect(messages(context)).toContainEqual(expect.objectContaining({
+      type: 'host_key_changed', canRetryWithRsa: false, expectedKeyType: 'ssh-rsa',
+    }));
+    expect(context.internal.pendingReceiveKeys).toBeNull();
+    expect(context.ws.close).toHaveBeenCalledWith(1000);
+  });
+
   it('completes native certificate KEX, NEWKEYS and none authentication before opening a shell', async () => {
     const context = createSession();
     const cert = await acceptCertificate(context);
     expect(context.internal.negotiatedHostKeyAlgorithm).toBe(CERT);
-    expect(context.internal.derivedKeys).not.toBeNull();
+    expect(context.internal.pendingReceiveKeys).not.toBeNull();
     expect(context.internal.hostKeyFingerprint).toBe(await fingerprintHostKey(cert.host.blob));
     expect(messages(context)).toContainEqual(expect.objectContaining({
       type: 'host_key_verified', host: 'ssh.example.com', port: 2222, keyType: CERT,
@@ -110,7 +176,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     const context = createSession();
     await start(context, serverOffer([`${algorithm}-cert-v01@openssh.com`]));
     await context.internal.handleKEXPacket(31, await reply(context, cert.blob, host));
-    expect(context.internal.derivedKeys).not.toBeNull();
+    expect(context.internal.pendingReceiveKeys).not.toBeNull();
     expect(context.internal.hostKeyFingerprint).toBe(await fingerprintHostKey(host.blob));
     expect(context.ws.close).not.toHaveBeenCalled();
   });
@@ -147,7 +213,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     expect(context.ws.close).toHaveBeenCalledWith(1000);
     expect(messages(context)).toContainEqual(expect.objectContaining({ event: 'host_key_invalid' }));
     expect(messages(context).some((message) => message.type === 'host_key_verified')).toBe(false);
-    expect(context.internal.derivedKeys).toBeNull();
+    expect(context.internal.pendingReceiveKeys).toBeNull();
   });
 
   it.each(['first seen', 'known fingerprint', 'verifier failure', 'rekey'])('rejects an unverified raw host key before trust or NEWKEYS: %s', async (stage) => {
@@ -171,7 +237,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     expect(context.socket.close).toHaveBeenCalledOnce();
     expect(messages(context)).toContainEqual(expect.objectContaining({ event: 'host_key_invalid' }));
     expect(messages(context).some(m => m.type === 'host_key_verified' || m.type === 'host_key_changed' || m.event === 'host_key_accepted')).toBe(false);
-    if (stage !== 'rekey') expect(context.internal.derivedKeys).toBeNull();
+    if (stage !== 'rekey') expect(context.internal.pendingReceiveKeys).toBeNull();
   });
 
   it('rejects both invalid certificate signatures and invalid KEX signatures', async () => {
@@ -185,7 +251,7 @@ describe('SSHSession host certificate compatibility (#169)', () => {
       expect(context.ws.close).toHaveBeenCalledWith(1000);
       expect(context.socket.close).toHaveBeenCalledOnce();
       expect(messages(context).some((message) => message.type === 'host_key_verified')).toBe(false);
-      expect(context.internal.derivedKeys).toBeNull();
+      expect(context.internal.pendingReceiveKeys).toBeNull();
     }
   });
 
@@ -224,8 +290,8 @@ describe('SSHSession host certificate compatibility (#169)', () => {
       });
       await acceptCertificate(context);
       expect(messages(context).some((message) => message.type === 'host_key_changed')).toBe(false);
-      expect(messages(context).some((message) => message.type === 'host_key_verified')).toBe(false);
-      expect(context.internal.derivedKeys !== null).toBe(matches);
+      expect(messages(context).some((message) => message.type === 'host_key_verified' || message.type === 'host_key_type_learned')).toBe(false);
+      expect(context.internal.pendingReceiveKeys !== null).toBe(matches);
       expect(context.ws.close.mock.calls.length > 0).toBe(!matches);
     }
   });
@@ -300,6 +366,6 @@ describe('SSHSession host certificate compatibility (#169)', () => {
     });
     await context.internal.handleKEXPacket(31, packet);
     expect(messages(context).some((item) => item.type === 'host_key_verified')).toBe(false);
-    expect(context.internal.derivedKeys).toBeNull();
+    expect(context.internal.pendingReceiveKeys).toBeNull();
   });
 });

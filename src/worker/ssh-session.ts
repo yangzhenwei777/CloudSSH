@@ -1,11 +1,17 @@
 import { emptyAgentSessionState, MAX_AGENT_RESUME_CLIENT_BYTES } from '../agent-session-state';
+import { isHostKeyFingerprint } from '../known-hosts-schema';
 import { MCP_CONTEXT_TTL_MS } from '../mcp-schema';
 import {
+  type CipherSpec,
   getCipherSpec,
   getMacAlgorithmsForCipher,
   getMacSpec,
+  hostKeyAlgorithmsForType,
+  hostKeyTypeForAlgorithm,
   isCurve25519KEXAlgorithm,
   KEX_ALGORITHM_ECDH_NISTP256,
+  normalizeHostKeyType,
+  SUPPORTED_HOST_KEY_ALGORITHMS,
 } from '../ssh/algorithms';
 import { SSHAuth } from '../ssh/auth';
 import {
@@ -97,6 +103,7 @@ const KEEPALIVE_REQUEST = concat(
   Uint8Array.of(1) // want_reply
 );
 const KEEPALIVE_INTERVAL_MS = 25_000;
+const MAX_DEFERRED_REKEY_REPLIES = 128;
 const KEEPALIVE_REPLY_TIMEOUT_MS = 10_000;
 const MAX_KEEPALIVE_FAILURES = 3;
 const MAX_PARTIAL_AUTHENTICATION_STAGES = 8;
@@ -114,12 +121,26 @@ const MAX_INPUT_QUEUE_BYTES = 4 * 1024 * 1024;
 const MAX_SSH_VERSION_PREAMBLE_BYTES = 64 * 1024;
 const MAX_SSH_IDENTIFICATION_BYTES = 255; // RFC 4253 §4.2, including CRLF.
 
+function packetString(payload: Uint8Array, offset: number): Uint8Array {
+  if (payload.length < offset + 4) throw new Error('Truncated SSH string length');
+  const start = offset + 4;
+  const length = readUint32(payload, offset);
+  if (length > payload.length - start) throw new Error('Truncated SSH string');
+  return payload.subarray(start, start + length);
+}
+
 type ActiveAuthMethod = 'none' | 'password' | 'publickey' | 'keyboard-interactive';
 
 interface KeepaliveProbe {
   sequence: number | null; // null while queued: no reply can belong to this probe yet.
   sentAt: number;
   timeout?: ReturnType<typeof setTimeout>;
+}
+
+interface ReceiveKeys {
+  cipher: SSHAESGCMCipher | SSHAESCTRCipher;
+  mac: SSHHMAC | null;
+  spec: CipherSpec;
 }
 
 /** Browser sockets and headless operation sinks share only lifecycle notifications. */
@@ -132,6 +153,8 @@ export interface SSHSessionOptions {
   ownsWebSocket?: boolean;
   /** Share routes disable interactive prompts on every jump hop as well as the target. */
   allowKeyboardInteractive?: boolean;
+  /** Read-only clients (including share hops and MCP) cannot create or replace pins. */
+  allowHostKeyMutation?: boolean;
   /** Keeps final audit writes alive after a WebSocket/SSH close event returns. */
   waitUntil?: (promise: Promise<unknown>) => void;
   /**
@@ -148,6 +171,7 @@ export interface SSHSessionOptions {
 export class SSHSession {
   private readonly textEncoder = new TextEncoder();
   private readonly textDecoder = new TextDecoder();
+  private readonly terminalContextDecoder = new TextDecoder();
   private ws: SSHSessionClient;
   private mcpContextExpiresAt = 0;
   private sftpWs: WebSocket | null = null;
@@ -166,7 +190,9 @@ export class SSHSession {
   private decryptCipher: SSHAESGCMCipher | SSHAESCTRCipher | null = null;
   private encryptMac: SSHHMAC | null = null;
   private decryptMac: SSHHMAC | null = null;
-  private derivedKeys: SessionKeys | null = null;
+  private activeCipherC2S = getCipherSpec('aes128-gcm@openssh.com');
+  private activeCipherS2C = getCipherSpec('aes128-gcm@openssh.com');
+  private pendingReceiveKeys: ReceiveKeys | null = null;
 
   private seqNumSend: number = 0;
   private sessionID: Uint8Array | null = null;
@@ -227,6 +253,7 @@ export class SSHSession {
   private isRekeying: boolean = false;
   private previousStateBeforeRekey: 'ready' | 'tunnel-ready' = 'ready';
   private rekeyWaiters: Array<() => void> = [];
+  private deferredRekeyReplies: Uint8Array[] = [];
   private hostKeyFingerprint: string = '';
   private hostKeyType: string = 'unknown';
 
@@ -292,6 +319,7 @@ export class SSHSession {
   private readonly openShellOnAuth: boolean;
   private readonly ownsWebSocket: boolean;
   private readonly allowKeyboardInteractive: boolean;
+  private readonly allowHostKeyMutation: boolean;
   private readonly waitUntil?: (promise: Promise<unknown>) => void;
   private authenticatedResolve!: () => void;
   private authenticatedReject!: (error: Error) => void;
@@ -345,6 +373,8 @@ export class SSHSession {
     this.openShellOnAuth = options.openShellOnAuth !== false;
     this.ownsWebSocket = options.ownsWebSocket !== false;
     this.allowKeyboardInteractive = options.allowKeyboardInteractive !== false;
+    this.allowHostKeyMutation = options.allowHostKeyMutation !== false &&
+      config.sessionPolicy?.allowHostKeyMutation !== false;
     this.waitUntil = options.waitUntil;
     this.colo = options.colo || 'UNKNOWN';
     this.onRttUpdated = options.onRttUpdated;
@@ -438,6 +468,8 @@ export class SSHSession {
   }
 
   private async openByteStream(destination?: { host: string; port: number }): Promise<DirectTcpipStream> {
+    while (this.isRekeying) await this.waitForRekey();
+    if (this.closed) throw new Error('SSH session closed');
     const channelID = this.nextChannelID++;
     const channel = new SSHChannel(this.channelMaxPacketSize);
     this.channels.set(channelID, channel);
@@ -459,6 +491,8 @@ export class SSHSession {
       }, 15_000);
       this.pendingDirectTcpip.set(channelID, { resolve, reject, timeout, subsystem: !destination });
     });
+    // The open can fail while the initial packet is still awaiting its write.
+    void opened.catch(() => {});
 
     try {
       await this.sendEncrypted(destination
@@ -504,24 +538,16 @@ export class SSHSession {
   private async startReading(): Promise<void> {
     const reader = this.socket.readable.getReader();
 
-    let leftover: Uint8Array | null = null;
-
     try {
       while (!this.closed) {
-        let value: Uint8Array;
-        if (leftover) {
-          value = leftover;
-          leftover = null;
-        } else {
-          const result = await reader.read();
-          if (this.closed) break;
-          if (result.done) {
-            this.sendError('SSH 服务器断开连接 (Socket closed by remote)', 'remote_closed');
-            this.close();
-            break;
-          }
-          value = result.value;
+        const result = await reader.read();
+        if (this.closed) break;
+        if (result.done) {
+          this.sendError('SSH 服务器断开连接 (Socket closed by remote)', 'remote_closed');
+          this.close();
+          break;
         }
+        const value: Uint8Array = result.value;
 
         // 被动存活看门狗：任何入站数据都刷新最后活动时间戳（与写路径解耦）
         this.lastPacketAt = Date.now();
@@ -601,11 +627,30 @@ export class SSHSession {
         this.sendDebug(() => `Send error to client failed: ${e instanceof Error ? e.message : e}`);
       }
       this.close();
+    } finally {
+      reader.releaseLock();
     }
   }
 
+  private buildKexInit(keyType?: string, rsaOnly = false): Uint8Array {
+    const preferred = hostKeyAlgorithmsForType(rsaOnly ? 'ssh-rsa' : keyType);
+    return KEXInitBuilder.build(rsaOnly ? preferred : [
+      ...preferred,
+      ...SUPPORTED_HOST_KEY_ALGORITHMS.filter(algorithm => !preferred.includes(algorithm)),
+    ]);
+  }
+
   private async startKEX(): Promise<void> {
-    this.kexInitLocal = KEXInitBuilder.build();
+    const { expectedFingerprint, expectedHostKeyType, verifyLegacyRsa } = this.config;
+    if (verifyLegacyRsa === true && !isHostKeyFingerprint(expectedFingerprint)) {
+      this.sendError('无法验证原指纹，连接已终止', 'host_key_invalid');
+      this.close(true);
+      return;
+    }
+    this.kexInitLocal = this.buildKexInit(
+      expectedFingerprint ? expectedHostKeyType : undefined,
+      verifyLegacyRsa === true
+    );
 
     const packet = await SSHPacketBuilder.build(this.kexInitLocal, 8, null, this.seqNumSend);
     this.seqNumSend = nextSequenceNumber(this.seqNumSend);
@@ -673,7 +718,7 @@ export class SSHSession {
       throw new Error('Encryption not initialized');
     }
 
-    const cipher = getCipherSpec(this.negotiatedCipherC2S);
+    const cipher = this.activeCipherC2S;
     const packet = await SSHPacketBuilder.build(
       payload,
       cipher.blockSize,
@@ -694,7 +739,7 @@ export class SSHSession {
       throw new Error('Encryption not initialized');
     }
 
-    const cipher = getCipherSpec(this.negotiatedCipherC2S);
+    const cipher = this.activeCipherC2S;
     const packet = await SSHPacketBuilder.buildWithPayloadWriter(
       chunk.payloadLength,
       (packet, offset) =>
@@ -718,16 +763,15 @@ export class SSHSession {
   private async processPackets(): Promise<void> {
     while (!this.closed) {
       // Encryption state changes after handling SSH_MSG_NEWKEYS
-      // (handlePacket -> enableEncryption). The first encrypted packet can
+      // (handlePacket -> activateReceiveKeys). The first encrypted packet can
       // arrive in the same read chunk as NEWKEYS, so these parameters MUST be
       // recomputed for every packet. If they go stale, the ciphertext's first
       // bytes are misread as packet_length, e.g. "Packet length 965473881
       // exceeds maximum allowed size 262144".
-      const cipher = this.decryptCipher ? getCipherSpec(this.negotiatedCipherS2C) : null;
+      const cipher = this.decryptCipher ? this.activeCipherS2C : null;
       const blockSize = cipher ? cipher.blockSize : 8;
       const hasAuthTag = !!cipher?.aead;
-      const macLength =
-        this.decryptCipher && !hasAuthTag ? getMacSpec(this.negotiatedMacS2C).length : 0;
+      const macLength = this.decryptCipher && !hasAuthTag ? this.decryptMac?.length ?? 0 : 0;
       const hasDecrypt = !!this.decryptCipher;
       this.sendDebug(
         () =>
@@ -837,30 +881,23 @@ export class SSHSession {
     //   string    request_name
     //   boolean   want_reply
     //   ...       request-specific data
-    let offset = 1;
-    const nameLen =
-      (payload[offset] << 24) |
-      (payload[offset + 1] << 16) |
-      (payload[offset + 2] << 8) |
-      payload[offset + 3];
-    offset += 4;
-    const requestName = this.textDecoder.decode(payload.subarray(offset, offset + nameLen));
-    offset += nameLen;
-    const wantReply = payload[offset] !== 0;
-
-    this.sendDebug(`Global request: ${requestName}, wantReply=${wantReply}`);
+    const name = packetString(payload, 1);
+    const flagOffset = 5 + name.length;
+    if (payload.length <= flagOffset) throw new Error('Truncated SSH global request');
+    const requestName = this.textDecoder.decode(name);
+    const wantReply = payload[flagOffset] !== 0;
 
     if (requestName === 'keepalive@openssh.com') {
       if (wantReply) {
         const reply = new Uint8Array([SSH_MSG_REQUEST_SUCCESS]);
-        await this.sendEncrypted(reply);
+        await this.sendPacketReply(reply);
       }
       return;
     }
 
     if (wantReply) {
       const reply = new Uint8Array([SSH_MSG_REQUEST_FAILURE]);
-      await this.sendEncrypted(reply);
+      await this.sendPacketReply(reply);
     }
   }
 
@@ -883,7 +920,7 @@ export class SSHSession {
   }
 
   private async sendKeepalive(): Promise<void> {
-    if (this.closed || this.keepaliveProbe) return;
+    if (this.closed || this.isRekeying || this.keepaliveProbe) return;
     const probe: KeepaliveProbe = { sequence: null, sentAt: 0 };
     this.keepaliveProbe = probe;
     try {
@@ -984,6 +1021,11 @@ export class SSHSession {
     this.sendDebug(`handleKEXPacket: msgType=${msgType}`);
     switch (msgType) {
       case SSH_MSG_KEXINIT: {
+        if (this.kexInitRemote) {
+          this.sendError('重复的密钥交换初始化报文', 'algorithm_error');
+          this.close(true);
+          break;
+        }
         this.kexInitRemote = payload;
         this.sendDebug('Received KEXINIT from server');
         try {
@@ -1047,14 +1089,7 @@ export class SSHSession {
         break;
 
       case SSH_MSG_NEWKEYS: {
-        this.sendDebug(`Received NEWKEYS, seqNumSend=${this.seqNumSend}`);
-        const newKeys = new Uint8Array([SSH_MSG_NEWKEYS]);
-        const packet = await SSHPacketBuilder.build(newKeys, 8, null, this.seqNumSend);
-        this.seqNumSend = nextSequenceNumber(this.seqNumSend);
-        await this.writeSocket(packet);
-        this.sendDebug(`Client NEWKEYS sent, seqNumSend=${this.seqNumSend}`);
-
-        await this.enableEncryption();
+        this.activateReceiveKeys();
         this.sendDebug('Encryption enabled');
 
         this.state = 'auth';
@@ -1087,8 +1122,8 @@ export class SSHSession {
     this.state = 'rekey';
 
     // 1. 生成并发送客户端 KEXINIT（在当前活跃密钥下加密发送）
-    this.kexInitLocal = KEXInitBuilder.build();
-    await this.sendEncrypted(this.kexInitLocal);
+    this.kexInitLocal = this.buildKexInit(this.hostKeyType);
+    await this.sendEncryptedPacket(() => this.buildEncryptedPacket(this.kexInitLocal!));
 
     // 2. 解析服务端 KEXINIT 并协商算法
     this.kexInitRemote = serverKexPayload;
@@ -1164,7 +1199,7 @@ export class SSHSession {
       throw new Error(`Unsupported KEX algorithm: ${this.negotiatedKexAlgorithm}`);
     }
 
-    await this.sendEncrypted(kexInit);
+    await this.sendEncryptedPacket(() => this.buildEncryptedPacket(kexInit));
   }
 
   private async handleRekeyPacket(msgType: number, payload: Uint8Array): Promise<void> {
@@ -1177,13 +1212,7 @@ export class SSHSession {
 
       case SSH_MSG_NEWKEYS: {
         this.sendDebug('Received Rekey NEWKEYS from server');
-        // 响应客户端 NEWKEYS（在旧密钥下加密发送）
-        const newKeys = new Uint8Array([SSH_MSG_NEWKEYS]);
-        await this.sendEncrypted(newKeys);
-        this.sendDebug('Client Rekey NEWKEYS sent');
-
-        // 切换至重协商产生的新密钥
-        await this.enableEncryption();
+        this.activateReceiveKeys();
         this.sendDebug('Rekey encryption enabled with new keys');
 
         // 恢复至原会话状态
@@ -1207,6 +1236,12 @@ export class SSHSession {
     this.isRekeying = false;
     this.sendDebug(`Rekey finished, returned to state: ${this.state}`);
 
+    const replies = this.deferredRekeyReplies.splice(0);
+    if (replies.length) {
+      const writes = replies.map(payload => this.sendEncrypted(payload));
+      void Promise.all(writes).catch(() => this.close());
+    }
+
     // 唤醒在重协商期间暂停的数据写入
     for (const wake of this.rekeyWaiters) wake();
     this.rekeyWaiters = [];
@@ -1219,6 +1254,7 @@ export class SSHSession {
   }
 
   private async handleECDHReply(payload: Uint8Array): Promise<void> {
+    if (this.pendingReceiveKeys) throw new Error('Duplicate SSH key exchange reply');
     this.sendDebug('Parsing ECDH_REPLY...');
     const { hostKey, serverRawPublicKey, signature } = ECDHKeyExchange.parseReply(payload);
     this.sendDebug(
@@ -1262,82 +1298,89 @@ export class SSHSession {
     } else {
       throw new Error(`Unsupported KEX algorithm: ${this.negotiatedKexAlgorithm}`);
     }
-    this.sendDebug(`Shared secret: ${sharedSecret.length} bytes`);
-
-    const H = isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)
-      ? await Curve25519KeyExchange.computeExchangeHash(
-          this.transport.getLocalVersion(),
-          this.transport.getRemoteVersion(),
-          this.kexInitLocal!,
-          this.kexInitRemote!,
-          hostKey,
-          this.kexRawPublicKey,
-          serverRawPublicKey,
-          sharedSecret
-        )
-      : await ECDHKeyExchange.computeExchangeHash(
-          this.transport.getLocalVersion(),
-          this.transport.getRemoteVersion(),
-          this.kexInitLocal!,
-          this.kexInitRemote!,
-          hostKey,
-          this.kexRawPublicKey,
-          serverRawPublicKey,
-          sharedSecret
-        );
-    const hHex = Array.from(H)
-      .map((b) => b.toString(16).padStart(2, '0'))
-      .join('');
-    this.sendDebug(`Exchange hash H=${hHex}`);
-
-    if (this.closed) return;
-    // H above deliberately contains the ORIGINAL certificate, not the normalized raw key.
     try {
-      const verified = await verifySSHSignature(presentedKey.publicKeyBlob, signature, H);
+      this.sendDebug(`Shared secret: ${sharedSecret.length} bytes`);
+
+      const H = isCurve25519KEXAlgorithm(this.negotiatedKexAlgorithm)
+        ? await Curve25519KeyExchange.computeExchangeHash(
+            this.transport.getLocalVersion(),
+            this.transport.getRemoteVersion(),
+            this.kexInitLocal!,
+            this.kexInitRemote!,
+            hostKey,
+            this.kexRawPublicKey,
+            serverRawPublicKey,
+            sharedSecret
+          )
+        : await ECDHKeyExchange.computeExchangeHash(
+            this.transport.getLocalVersion(),
+            this.transport.getRemoteVersion(),
+            this.kexInitLocal!,
+            this.kexInitRemote!,
+            hostKey,
+            this.kexRawPublicKey,
+            serverRawPublicKey,
+            sharedSecret
+          );
+      const hHex = Array.from(H)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+      this.sendDebug(`Exchange hash H=${hHex}`);
+
       if (this.closed) return;
-      if (!verified) {
-        this.sendError('主机密钥签名验证失败，连接已终止', 'host_key_invalid');
+      // H above deliberately contains the ORIGINAL certificate, not the normalized raw key.
+      try {
+        const verified = await verifySSHSignature(presentedKey.publicKeyBlob, signature, H);
+        if (this.closed) return;
+        if (!verified) {
+          this.sendError('主机密钥签名验证失败，连接已终止', 'host_key_invalid');
+          this.close(true);
+          return;
+        }
+      } catch (error) {
+        if (this.closed) return;
+        this.sendDebug(`Signature verification error: ${error instanceof Error ? error.message : 'invalid signature'}`);
+        this.sendError('主机密钥或证书无效，连接已终止', 'host_key_invalid');
         this.close(true);
         return;
       }
-    } catch (error) {
-      if (this.closed) return;
-      this.sendDebug(`Signature verification error: ${error instanceof Error ? error.message : 'invalid signature'}`);
-      this.sendError('主机密钥或证书无效，连接已终止', 'host_key_invalid');
-      this.close(true);
-      return;
-    }
-    this.hostKeyType = presentedKey.keyType;
-    this.hostKeyFingerprint = await fingerprintHostKey(presentedKey.publicKeyBlob);
-    if (this.closed || !this.finalizeHostKeyTrust()) return;
-    this.acceptedHostKeyFingerprint ??= this.hostKeyFingerprint;
-    this.sendDebug(`Host key fingerprint: ${this.hostKeyFingerprint} (${this.hostKeyType})`);
-    if (presentedKey.certificate && !this.isRekeying) {
-      this.sendStatus('主机证书使用公钥指纹 TOFU 验证，未信任签发 CA', 'host_key_certificate_tofu');
-    }
+      this.hostKeyType = presentedKey.keyType;
+      this.hostKeyFingerprint = await fingerprintHostKey(presentedKey.publicKeyBlob);
+      if (this.closed || !this.finalizeHostKeyTrust()) return;
+      this.acceptedHostKeyFingerprint ??= this.hostKeyFingerprint;
+      this.sendDebug(`Host key fingerprint: ${this.hostKeyFingerprint} (${this.hostKeyType})`);
+      if (presentedKey.certificate && !this.isRekeying) {
+        this.sendStatus('主机证书使用公钥指纹 TOFU 验证，未信任签发 CA', 'host_key_certificate_tofu');
+      }
 
-    if (!this.sessionID) {
-      this.sessionID = H;
-      this.sendDebug('Session ID set');
+      if (!this.sessionID) {
+        this.sessionID = H;
+        this.sendDebug('Session ID set');
+      }
+
+      const cipherC2S = getCipherSpec(this.negotiatedCipherC2S);
+      const cipherS2C = getCipherSpec(this.negotiatedCipherS2C);
+      const macC2S = getMacSpec(this.negotiatedMacC2S);
+      const macS2C = getMacSpec(this.negotiatedMacS2C);
+
+      const derivedKeys = await KeyDerivation.deriveKeys(
+        sharedSecret,
+        H,
+        this.sessionID!,
+        cipherC2S.ivLength,
+        cipherS2C.ivLength,
+        macC2S.keyLength,
+        macS2C.keyLength
+      );
+      if (this.closed) {
+        this.clearKeyMaterial(derivedKeys);
+        return;
+      }
+      await this.sendNewKeys(derivedKeys);
+      this.sendDebug('Client NEWKEYS sent, waiting for peer NEWKEYS');
+    } finally {
+      sharedSecret.fill(0);
     }
-
-    const cipherC2S = getCipherSpec(this.negotiatedCipherC2S);
-    const cipherS2C = getCipherSpec(this.negotiatedCipherS2C);
-    const macC2S = getMacSpec(this.negotiatedMacC2S);
-    const macS2C = getMacSpec(this.negotiatedMacS2C);
-
-    const derivedKeys = await KeyDerivation.deriveKeys(
-      sharedSecret,
-      H,
-      this.sessionID!,
-      cipherC2S.ivLength,
-      cipherS2C.ivLength,
-      macC2S.keyLength,
-      macS2C.keyLength
-    );
-    if (this.closed) return;
-    this.derivedKeys = derivedKeys;
-    this.sendDebug('Keys derived, waiting for NEWKEYS');
   }
 
   /**
@@ -1353,7 +1396,13 @@ export class SSHSession {
       }
       return true;
     }
-    const expectedFingerprint = this.config.expectedFingerprint;
+    const { expectedFingerprint, verifyLegacyRsa } = this.config;
+    const expectedKeyType = normalizeHostKeyType(this.config.expectedHostKeyType);
+    if (!expectedFingerprint && (!this.allowHostKeyMutation || verifyLegacyRsa === true)) {
+      this.sendError('缺少已信任的主机指纹，连接已终止', 'host_key_invalid');
+      this.close(true);
+      return false;
+    }
     const host = this.config.knownHostIdentity || this.config.host;
     const commonMessage = {
       fingerprint: this.hostKeyFingerprint,
@@ -1364,21 +1413,27 @@ export class SSHSession {
     };
 
     if (expectedFingerprint && expectedFingerprint !== this.hostKeyFingerprint) {
-      const mayReplaceHostKey = this.config.sessionPolicy?.allowHostKeyMutation !== false;
+      const mayReplaceHostKey = this.allowHostKeyMutation && verifyLegacyRsa !== true;
       if (mayReplaceHostKey) {
+        const offered = !expectedKeyType && this.kexInitRemote
+          ? parseKEXInit(this.kexInitRemote).hostKeyAlgorithms : [];
+        const rsa = hostKeyAlgorithmsForType('ssh-rsa').find(algorithm => offered.includes(algorithm));
+        const canRetryWithRsa = !!rsa && hostKeyTypeForAlgorithm(rsa) !== this.hostKeyType;
         try {
           this.ws.send(
             JSON.stringify({
               type: 'host_key_changed',
               ...commonMessage,
               expectedFingerprint,
+              expectedKeyType,
+              canRetryWithRsa,
             })
           );
         } catch {
           /* WebSocket 已关闭 */
         }
       }
-      this.sendError('主机密钥指纹变更！请确认是否为预期行为。', 'host_key_changed');
+      this.sendError('本次主机密钥指纹与已保存的指纹不符，连接已阻断。', 'host_key_changed');
       this.sendError(`已知指纹: ${expectedFingerprint}`, 'host_key_known', {
         fingerprint: expectedFingerprint,
       });
@@ -1392,7 +1447,7 @@ export class SSHSession {
       );
       if (mayReplaceHostKey) {
         this.sendError('连接已阻断。请在确认对话框中核对并决定是否信任新指纹。', 'host_key_trust_instruction');
-      } else {
+      } else if (!this.allowHostKeyMutation) {
         this.sendError('连接已阻断。分享会话不允许替换所有者已信任的主机指纹。', 'host_key_share_change_blocked');
       }
       this.close(true);
@@ -1401,6 +1456,14 @@ export class SSHSession {
 
     if (expectedFingerprint) {
       this.sendStatus(`主机密钥验证通过 (${this.hostKeyType}) ✓`, 'host_key_accepted');
+      if (!expectedKeyType && this.allowHostKeyMutation) {
+        // Not a first-seen write: only backfill metadata on this exact existing pin.
+        try {
+          this.ws.send(JSON.stringify({ type: 'host_key_type_learned', ...commonMessage, firstSeen: false }));
+        } catch {
+          /* WebSocket 已关闭 */
+        }
+      }
       return true;
     }
 
@@ -1423,42 +1486,67 @@ export class SSHSession {
     return true;
   }
 
-  private async enableEncryption(): Promise<void> {
-    const keys = this.derivedKeys!;
+  private async sendNewKeys(keys: SessionKeys): Promise<void> {
     const cipherC2S = getCipherSpec(this.negotiatedCipherC2S);
     const cipherS2C = getCipherSpec(this.negotiatedCipherS2C);
     const encKeyC2S = keys.encKeyClientToServer.subarray(0, cipherC2S.keyLength);
     const encKeyS2C = keys.encKeyServerToClient.subarray(0, cipherS2C.keyLength);
 
-    this.sendDebug('Initializing ciphers');
+    const encrypt = cipherC2S.aead
+      ? new SSHAESGCMCipher(encKeyC2S, keys.ivClientToServer)
+      : new SSHAESCTRCipher(encKeyC2S, keys.ivClientToServer);
+    const decrypt = cipherS2C.aead
+      ? new SSHAESGCMCipher(encKeyS2C, keys.ivServerToClient)
+      : new SSHAESCTRCipher(encKeyS2C, keys.ivServerToClient);
+    const encryptMac = cipherC2S.aead || this.negotiatedMacC2S === 'none'
+      ? null : new SSHHMAC(this.negotiatedMacC2S, keys.integrityKeyC2S);
+    const decryptMac = cipherS2C.aead || this.negotiatedMacS2C === 'none'
+      ? null : new SSHHMAC(this.negotiatedMacS2C, keys.integrityKeyS2C);
 
-    if (cipherC2S.mode === 'gcm') {
-      this.encryptCipher = new SSHAESGCMCipher(encKeyC2S, keys.ivClientToServer);
-      this.encryptMac = null;
-    } else {
-      this.encryptCipher = new SSHAESCTRCipher(encKeyC2S, keys.ivClientToServer);
-      this.encryptMac =
-        this.negotiatedMacC2S === 'none'
-          ? null
-          : new SSHHMAC(this.negotiatedMacC2S, keys.integrityKeyC2S);
+    try {
+      await encrypt.init();
+      await decrypt.init();
+      await encryptMac?.init();
+      await decryptMac?.init();
+    } finally {
+      this.clearKeyMaterial(keys);
     }
-    await this.encryptCipher.init();
-    if (this.encryptMac) await this.encryptMac.init();
+    if (this.closed) throw new Error('SSH session closed during key exchange');
 
-    if (cipherS2C.mode === 'gcm') {
-      this.decryptCipher = new SSHAESGCMCipher(encKeyS2C, keys.ivServerToClient);
-      this.decryptMac = null;
-    } else {
-      this.decryptCipher = new SSHAESCTRCipher(encKeyS2C, keys.ivServerToClient);
-      this.decryptMac =
-        this.negotiatedMacS2C === 'none'
-          ? null
-          : new SSHHMAC(this.negotiatedMacS2C, keys.integrityKeyS2C);
-    }
-    await this.decryptCipher.init();
-    if (this.decryptMac) await this.decryptMac.init();
+    const payload = Uint8Array.of(SSH_MSG_NEWKEYS);
+    await this.sendEncryptedPacket(async () => {
+      if (this.encryptCipher) return this.buildEncryptedPacket(payload);
+      const packet = await SSHPacketBuilder.build(payload, 8, null, this.seqNumSend);
+      this.seqNumSend = nextSequenceNumber(this.seqNumSend);
+      return packet;
+    }, undefined, () => {
+      // Our NEWKEYS is the last packet to use the previous TX keys.
+      this.encryptCipher = encrypt;
+      this.encryptMac = encryptMac;
+      this.activeCipherC2S = cipherC2S;
+    });
+    if (this.closed) throw new Error('SSH session closed during key exchange');
+    this.pendingReceiveKeys = { cipher: decrypt, mac: decryptMac, spec: cipherS2C };
+  }
 
-    this.sendDebug('Ciphers initialized');
+  private activateReceiveKeys(): void {
+    const pending = this.pendingReceiveKeys;
+    if (!pending) throw new Error('SSH NEWKEYS arrived before verified key exchange');
+    this.pendingReceiveKeys = null;
+
+    // The peer's NEWKEYS used its previous keys. From now on RX uses the new keys.
+    this.decryptCipher = pending.cipher;
+    this.decryptMac = pending.mac;
+    this.activeCipherS2C = pending.spec;
+  }
+
+  private clearKeyMaterial(keys: SessionKeys): void {
+    keys.ivClientToServer.fill(0);
+    keys.ivServerToClient.fill(0);
+    keys.encKeyClientToServer.fill(0);
+    keys.encKeyServerToClient.fill(0);
+    keys.integrityKeyC2S.fill(0);
+    keys.integrityKeyS2C.fill(0);
   }
 
   private async sendServiceRequest(): Promise<void> {
@@ -1469,8 +1557,7 @@ export class SSHSession {
     new DataView(serviceRequest.buffer).setUint32(1, nameBytes.length, false);
     serviceRequest.set(nameBytes, 5);
 
-    const packet = await this.buildEncryptedPacket(serviceRequest);
-    await this.writeSocket(packet);
+    await this.sendEncrypted(serviceRequest);
   }
 
   private async authenticate(): Promise<void> {
@@ -1619,7 +1706,7 @@ export class SSHSession {
         }
         try {
           this.serverSigAlgs = parseServerSigAlgs(payload);
-          this.sendDebug(`server-sig-algs: [${this.serverSigAlgs.join(',')}]`);
+          this.sendDebug(`Received ${this.serverSigAlgs.length} server signature algorithms`);
         } catch (e) {
           const errMsg = e instanceof Error ? e.message : String(e);
           this.sendDebug(`Parse SSH_MSG_EXT_INFO failed: ${errMsg}`);
@@ -1636,6 +1723,7 @@ export class SSHSession {
       case SSH_MSG_USERAUTH_SUCCESS:
         this.clearPendingAuthChallenge();
         this.activeAuthMethod = null;
+        this.clearCredentials();
         this.sendStatus('认证成功', 'auth_success');
         this.startKeepalive();
         if (this.openShellOnAuth) {
@@ -1759,7 +1847,8 @@ export class SSHSession {
 
   private getChannelIDFromPayload(payload: Uint8Array): number {
     // Most channel messages have recipient_channel at offset 1
-    return (payload[1] << 24) | (payload[2] << 16) | (payload[3] << 8) | payload[4];
+    if (payload.length < 5) throw new Error('Truncated SSH channel ID');
+    return readUint32(payload, 1);
   }
 
   private getChannelByID(localChannelID: number): SSHChannel | undefined {
@@ -1782,7 +1871,7 @@ export class SSHSession {
 
         const directPending = this.pendingDirectTcpip.get(channelID);
         if (directPending?.subsystem) {
-          await this.sendEncrypted(channel.buildSubsystemRequest('sftp'));
+          await this.sendPacketReply(channel.buildSubsystemRequest('sftp'));
         } else if (directPending) {
           clearTimeout(directPending.timeout);
           this.pendingDirectTcpip.delete(channelID);
@@ -1792,12 +1881,12 @@ export class SSHSession {
         } else if (channel === this.shellChannel) {
           // Shell channel: send PTY request
           const ptyReq = channel.buildPTYRequest(this.terminalSize.cols, this.terminalSize.rows);
-          await this.sendEncrypted(ptyReq);
+          await this.sendPacketReply(ptyReq);
         } else if (this.sftpHandler && channelID === this.sftpHandler.getChannelID()) {
           // SFTP channel: send subsystem request
           this.sendDebug(`SFTP channel confirmed, sending subsystem request`);
           const subsystemReq = channel.buildSubsystemRequest('sftp');
-          await this.sendEncrypted(subsystemReq);
+          await this.sendPacketReply(subsystemReq);
         } else {
           // Exec channel: send exec request
           const execCh = this.activeExecChannels.get(channelID);
@@ -1811,15 +1900,8 @@ export class SSHSession {
 
       case SSH_MSG_CHANNEL_OPEN_FAILURE: {
         const channelID = this.getChannelIDFromPayload(payload);
-        const reasonCode = (payload[5] << 24) | (payload[6] << 16) | (payload[7] << 8) | payload[8];
-        let offset = 9;
-        const descLen =
-          (payload[offset] << 24) |
-          (payload[offset + 1] << 16) |
-          (payload[offset + 2] << 8) |
-          payload[offset + 3];
-        offset += 4;
-        const description = this.textDecoder.decode(payload.subarray(offset, offset + descLen));
+        const description = this.textDecoder.decode(packetString(payload, 9));
+        const reasonCode = readUint32(payload, 5);
 
         this.channels.delete(channelID);
 
@@ -1841,6 +1923,7 @@ export class SSHSession {
           // SFTP channel open failed - notify frontend, don't close terminal
           this.sendDebug(`SFTP channel open failed: reason=${reasonCode}, desc=${description}`);
           this.sendSFTPError('init', `服务器不支持 SFTP: ${description}`);
+          this.sftpHandler.dispose();
           this.sftpHandler = null;
         } else if (this.isExecChannel(channelID)) {
           // Exec channel open failed - reject just this command, keep SSH session alive.
@@ -1868,7 +1951,7 @@ export class SSHSession {
         if (channelID === this.shellChannel.getLocalChannelID() && this.state === 'shell') {
           // PTY request confirmed, send shell request
           const shellReq = this.shellChannel.buildShellRequest();
-          await this.sendEncrypted(shellReq);
+          await this.sendPacketReply(shellReq);
           this.state = 'shell-requested';
           this.shellReadyTimeout = setTimeout(async () => {
             if (this.state === 'shell-requested') {
@@ -1962,7 +2045,7 @@ export class SSHSession {
           }
           // Feed terminal context for Agent
           try {
-            this.terminalContext.appendOutput(this.textDecoder.decode(outputData));
+            this.terminalContext.appendOutput(this.terminalContextDecoder.decode(outputData, { stream: true }));
           } catch {
             /* 解码/追加失败不影响主会话，静默忽略 */
           }
@@ -1995,18 +2078,9 @@ export class SSHSession {
         const channelID = this.getChannelIDFromPayload(payload);
         const channel = this.getChannelByID(channelID);
         if (!channel) return;
+        const stderrData = packetString(payload, 9);
 
         if (channel === this.shellChannel) {
-          // stderr data from shell - forward to terminal
-          let offset = 1 + 4; // skip msgType + recipient_channel
-          offset += 4; // skip dataTypeCode (4 bytes, unused)
-          const dataLen =
-            (payload[offset] << 24) |
-            (payload[offset + 1] << 16) |
-            (payload[offset + 2] << 8) |
-            payload[offset + 3];
-          offset += 4;
-          const stderrData = payload.subarray(offset, offset + dataLen);
           if (this.isDetached()) {
             this.handleDetachedTerminalOutput(stderrData, channel);
           } else {
@@ -2018,15 +2092,6 @@ export class SSHSession {
           // Exec channel extended data (stderr for Agent)
           const execCh = this.activeExecChannels.get(channelID);
           if (execCh) {
-            let offset = 1 + 4;
-            offset += 4; // skip dataTypeCode
-            const dataLen =
-              (payload[offset] << 24) |
-              (payload[offset + 1] << 16) |
-              (payload[offset + 2] << 8) |
-              payload[offset + 3];
-            offset += 4;
-            const stderrData = payload.subarray(offset, offset + dataLen);
             if (execCh.onExtendedData(stderrData)) {
               this.queueLocalWindowAdjust(stderrData.length, channel);
             } else {
@@ -2097,7 +2162,7 @@ export class SSHSession {
           const channel = this.channels.get(channelID);
           if (channel && !channel.isClosed()) {
             try {
-              await this.sendEncrypted(channel.buildClose());
+              await this.sendPacketReply(channel.buildClose());
             } catch {
               // Ignore send errors during close
             }
@@ -2114,6 +2179,7 @@ export class SSHSession {
           }
           if (this.sftpHandler && channelID === this.sftpHandler.getChannelID()) {
             this.sftpHandler.onChannelClosed();
+            this.sftpHandler.dispose();
             this.sftpHandler = null;
           }
           const execCh = this.activeExecChannels.get(channelID);
@@ -2128,16 +2194,10 @@ export class SSHSession {
       case SSH_MSG_CHANNEL_REQUEST: {
         // Parse server-initiated CHANNEL_REQUEST (e.g., exit-status for exec channels)
         const reqChannelID = this.getChannelIDFromPayload(payload);
-        let offset = 5; // skip msgType + channelID
-        const reqTypeLen =
-          (payload[offset] << 24) |
-          (payload[offset + 1] << 16) |
-          (payload[offset + 2] << 8) |
-          payload[offset + 3];
-        offset += 4;
-        const reqType = this.textDecoder.decode(payload.subarray(offset, offset + reqTypeLen));
-        offset += reqTypeLen;
-        offset += 1; // skip want_reply
+        const type = packetString(payload, 5);
+        const offset = 10 + type.length; // includes want_reply
+        if (payload.length < offset) throw new Error('Truncated SSH channel request');
+        const reqType = this.textDecoder.decode(type);
 
         if (reqType === 'exit-status') {
           const execCh = this.activeExecChannels.get(reqChannelID);
@@ -2369,9 +2429,9 @@ export class SSHSession {
       case 'sftp_upload_start':
         await this.sftpHandler.uploadStart(
           msg.path,
-          msg.size || 0,
+          msg.size === undefined ? 0 : msg.size,
           msg.overwrite === true,
-          typeof msg.resumeOffset === 'number' ? msg.resumeOffset : 0
+          msg.resumeOffset === undefined ? 0 : msg.resumeOffset
         );
         break;
       case 'sftp_upload_end':
@@ -2417,13 +2477,7 @@ export class SSHSession {
     this.sftpHandler = new SFTPHandler(
       channelID,
       sftpChannel,
-      async (payload: Uint8Array) => {
-        if (this.isRekeying) {
-          await this.waitForRekey();
-        }
-        this.sendDebug(() => `SFTP sendEncrypted: len=${payload.length}, type=${payload[0]}`);
-        return this.sendEncrypted(payload);
-      },
+      (chunk, channel) => this.sendEncryptedChannelData(chunk, channel),
       (msg: any) => {
         this.sendDebug(() => `SFTP sendJSON: type=${msg.type}`);
         this.auditSFTPResult(msg);
@@ -2653,16 +2707,17 @@ export class SSHSession {
   }
 
   private async flushChannelDataQueue(): Promise<void> {
-    if (this.channelDataFlushInProgress) return;
+    if (this.channelDataFlushInProgress || this.closed) return;
 
     this.channelDataFlushInProgress = true;
     try {
-      while (this.channelDataQueueHead < this.channelDataQueue.length) {
+      while (!this.closed && this.channelDataQueueHead < this.channelDataQueue.length) {
         const current = this.channelDataQueue[this.channelDataQueueHead];
         const chunk = this.shellChannel.takeChannelDataChunk(current, this.channelDataQueueOffset);
         if (!chunk) break;
 
         await this.sendEncryptedChannelData(chunk, this.shellChannel);
+        if (this.closed) break;
         this.channelDataQueueOffset += chunk.bytesConsumed;
 
         if (this.channelDataQueueOffset >= current.length) {
@@ -2677,6 +2732,7 @@ export class SSHSession {
         this.channelDataQueueHead = 0;
       }
     } catch (error) {
+      if (this.closed) return;
       const errMsg = error instanceof Error ? error.message : String(error);
       this.sendDebug(`flushChannelDataQueue ERROR: ${errMsg}`);
       this.sendError(`发送数据失败: ${errMsg}`, 'send_data_failed', { message: errMsg });
@@ -2745,7 +2801,21 @@ export class SSHSession {
   }
 
   private async sendEncrypted(payload: Uint8Array): Promise<void> {
+    while (this.isRekeying) await this.waitForRekey();
+    if (this.closed) throw new Error('SSH session closed');
     await this.sendEncryptedPacket(() => this.buildEncryptedPacket(payload));
+  }
+
+  private async sendPacketReply(payload: Uint8Array): Promise<void> {
+    if (!this.isRekeying) {
+      await this.sendEncrypted(payload);
+      return;
+    }
+    // The read loop must keep processing KEX while earlier channel packets drain.
+    if (this.deferredRekeyReplies.length >= MAX_DEFERRED_REKEY_REPLIES) {
+      throw new Error('Too many pending SSH replies during key exchange');
+    }
+    this.deferredRekeyReplies.push(payload);
   }
 
   private waitForRekey(): Promise<void> {
@@ -2757,15 +2827,22 @@ export class SSHSession {
     chunk: ChannelDataChunk,
     channel: SSHChannel
   ): Promise<void> {
-    if (this.isRekeying) {
-      await this.waitForRekey();
-    }
-    await this.sendEncryptedPacket(() => this.buildEncryptedChannelDataPacket(chunk, channel));
+    while (this.isRekeying) await this.waitForRekey();
+    if (this.closed) throw new Error('SSH session closed');
+    await this.sendEncryptedPacket(() => {
+      if (!this.isOpenChannel(channel)) throw new Error('SSH channel closed while writing');
+      return this.buildEncryptedChannelDataPacket(chunk, channel);
+    });
+  }
+
+  private isOpenChannel(channel: SSHChannel): boolean {
+    return !channel.isClosed() && this.channels.get(channel.getLocalChannelID()) === channel;
   }
 
   private async sendEncryptedPacket(
-    buildPacket: () => Promise<Uint8Array>,
-    beforeWrite?: (sequence: number) => void
+    buildPacket: () => Promise<Uint8Array | null>,
+    beforeWrite?: (sequence: number) => void,
+    afterWrite?: () => void
   ): Promise<void> {
     this.sendMutexPendingCount++;
     const operation = this.sendMutex.then(async () => {
@@ -2774,9 +2851,11 @@ export class SSHSession {
       // not at enqueue time or after write() (other packets / fast replies).
       const sequence = this.seqNumSend;
       const encrypted = await buildPacket();
+      if (!encrypted) return;
       if (this.closed) throw new Error('SSH session closed');
       beforeWrite?.(sequence);
       await this.writeSocket(encrypted);
+      if (!this.closed) afterWrite?.();
     });
 
     const release = () => {
@@ -2797,8 +2876,12 @@ export class SSHSession {
 
   private async sendLocalWindowAdjust(bytesToAdd: number, channel: SSHChannel): Promise<void> {
     try {
-      await this.sendEncrypted(channel.buildWindowAdjust(bytesToAdd));
+      while (this.isRekeying) await this.waitForRekey();
+      if (this.closed) return;
+      await this.sendEncryptedPacket(async () => this.isOpenChannel(channel)
+        ? this.buildEncryptedPacket(channel.buildWindowAdjust(bytesToAdd)) : null);
     } catch (error) {
+      if (this.closed) return;
       const errMsg = error instanceof Error ? error.message : String(error);
       this.sendDebug(`sendLocalWindowAdjust ERROR: ${errMsg}`);
       this.sendError(`发送窗口调整失败: ${errMsg}`, 'resize_failed', { message: errMsg });
@@ -3163,7 +3246,7 @@ export class SSHSession {
     execCh.onClose();
     try {
       if (!channel.isClosed()) {
-        await this.sendEncrypted(channel.buildClose());
+        await this.sendPacketReply(channel.buildClose());
       }
     } catch {
       // 弱网下发送失败也无妨：本地状态已清理，远端因窗口耗尽自行停止推送
@@ -3205,9 +3288,13 @@ export class SSHSession {
     openTimer = setTimeout(() => stop(new SshExecError('exec_channel_timeout', 'not_executed')), 5000);
     signal?.addEventListener('abort', onAbort, { once: true });
     const work = (async () => {
+      while (this.isRekeying) await this.waitForRekey();
+      if (this.closed) throw new Error('SSH session closed');
+      if (stopped) throw stopped;
       await this.sendEncrypted(channel.buildOpenSession(channelID));
       const opened = await execCh.getOpenedPromise();
       clearTimeout(openTimer);
+      while (this.isRekeying) await this.waitForRekey();
       if (stopped) throw stopped;
       if (execCh.isOpenFailed()) throw new SshExecError('exec_channel_rejected', 'not_executed');
       if (this.closed) throw new SshExecError('exec_transport_closed', 'not_executed');
@@ -3222,6 +3309,7 @@ export class SSHSession {
       if (this.closed && result.exitCode < 0) throw new SshExecError('exec_transport_closed', 'unknown');
       return result;
     })();
+    void work.catch(() => {});
     try {
       return await Promise.race([work, cancelled]);
     } catch (error) {
@@ -3236,7 +3324,7 @@ export class SSHSession {
       execCh.onClose();
       // Best effort: closing a channel does NOT prove all remote subprocesses stopped.
       if (!this.closed && execCh.isOpenConfirmed() && !channel.isClosed()) {
-        try { await this.sendEncrypted(channel.buildClose()); } catch { /* transport closing */ }
+        try { await this.sendPacketReply(channel.buildClose()); } catch { /* transport closing */ }
       }
     }
   }
@@ -3281,8 +3369,10 @@ export class SSHSession {
    */
   async computeRemoteChecksum(remotePath: string): Promise<string | null> {
     if (this.state !== 'ready' && this.state !== 'rekey') return null;
-    const escaped = `'${remotePath.replace(/'/g, "'\\''")}'`;
-    const cmd = `sha256sum ${escaped} 2>/dev/null || sha256 -q ${escaped} 2>/dev/null || shasum -a 256 ${escaped} 2>/dev/null`;
+    if (this.config.os === 'windows' || /[\0\r\n]/.test(remotePath)) return null;
+    const path = remotePath.startsWith('-') ? `./${remotePath}` : remotePath;
+    const escaped = `'${path.replace(/'/g, "'\\''")}'`;
+    const cmd = `sha256sum -- ${escaped} 2>/dev/null || sha256 -q -- ${escaped} 2>/dev/null || shasum -a 256 -- ${escaped} 2>/dev/null`;
     try {
       const res = await this.executeAgentCommand(cmd, 30000);
       if (res.exitCode === 0 && res.stdout.trim()) {
@@ -3528,6 +3618,7 @@ export class SSHSession {
     }
     this.clearPendingAuthChallenge();
     this.activeAuthMethod = null;
+    this.clearCredentials();
     if (this.keepaliveInterval) {
       clearInterval(this.keepaliveInterval);
       this.keepaliveInterval = null;
@@ -3580,7 +3671,14 @@ export class SSHSession {
     this.channelDataQueueOffset = 0;
     this.channelDataQueueBytes = 0;
     this.isRekeying = false;
+    for (const wake of this.rekeyWaiters) wake();
     this.rekeyWaiters = [];
+    this.deferredRekeyReplies = [];
+    this.pendingReceiveKeys = null;
+    this.encryptCipher = null;
+    this.decryptCipher = null;
+    this.encryptMac = null;
+    this.decryptMac = null;
     // In-flight and queued writes release their own slots as they settle.
     this.sendMutex = Promise.resolve();
     try {
@@ -3607,5 +3705,11 @@ export class SSHSession {
         this.sendDebug(() => `Close SSH ws: ${e instanceof Error ? e.message : e}`);
       }
     }
+  }
+
+  private clearCredentials(): void {
+    this.config.password = '';
+    delete this.config.privateKey;
+    delete this.config.cfAccessClientSecret;
   }
 }

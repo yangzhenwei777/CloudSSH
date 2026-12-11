@@ -15,6 +15,7 @@ class FakeSql {
 
   exec(query: string, ...values: unknown[]): { toArray: () => unknown[] } {
     this.statements.push({ query, values });
+    if (query.includes('FROM sqlite_schema')) return { toArray: () => [{ present: 1 }] };
 
     if (query.includes('PRAGMA table_info(servers)')) {
       return {
@@ -67,7 +68,7 @@ class FakeSql {
       if (this.accessUser) this.accessUser.username = String(values[0]);
       return { toArray: () => [] };
     }
-    if (query.includes('SELECT fingerprint FROM known_hosts WHERE')) {
+    if (query.includes('FROM known_hosts WHERE')) {
       return { toArray: () => [{ fingerprint: 'SHA256:trustedfingerprint' }] };
     }
     if (query.startsWith('INSERT INTO servers')) {
