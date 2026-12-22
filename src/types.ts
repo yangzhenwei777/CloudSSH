@@ -1,3 +1,5 @@
+import type { ServerExpiry } from './server-expiry-schema';
+
 export interface SSHPacket {
   length: number;
   paddingLength: number;
@@ -187,7 +189,7 @@ export interface Env {
   USER_DB: DurableObjectNamespace;
   SSH_SHARE: DurableObjectNamespace;
   IDLE_TIMEOUT?: string;
-  /** Optional 32-byte lowercase hex secret; enables the opt-in WebRTC RDP A/B prototype. */
+  /** Deployment-local RDP device-envelope signing root Durable Object. */
   RDP_AUTHORITY?: DurableObjectNamespace;
   TURNSTILE_SECRET?: string;
   TURNSTILE_SITEKEY?: string;
@@ -209,9 +211,6 @@ export interface Env {
   ADMIN_PASSWORD_HASH?: string;
   // 强制 Cloudflare Access 模式（可选；运行时 ctx.access 自动感知，绝不信任原始身份标头）
   CF_ACCESS?: string;
-  MOBILE_AUTH?: DurableObjectNamespace;
-  /** Optional off switch; pairing with existing GitHub/password accounts is on by default. */
-  MOBILE_API_ENABLED?: string;
 }
 
 /** /api/config 下发的密码认证公开参数（盐与迭代数非机密，供浏览器预拉伸） */
@@ -269,9 +268,25 @@ export interface ServerConfig {
   cf_ssh_ca_team?: string | null;
   /** 最近连接成功的 Unix 毫秒时间戳 */
   last_connected_at?: number | null;
+  /** 可选服务器到期与自动续期配置 */
+  expiry?: ServerExpiry | null;
   created_at: string;
   updated_at: string;
 }
+
+export type {
+  ExpiryLocale,
+  ExpiryNotifyChannel,
+  ExpiryReminderSettingsSummary,
+  ExpiryReminderTestPayload,
+  ExpiryReminderUpdatePayload,
+  ExpiryTargetKind,
+  ExpiryUrgency,
+  RemindDaysBefore,
+  RenewCycle,
+  ServerExpiry,
+  ServerExpiryInput,
+} from './server-expiry-schema';
 
 export type {
   ServerWorkLog,

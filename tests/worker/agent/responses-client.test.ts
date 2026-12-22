@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { normalizeAIBaseUrl } from '../../../src/ai-endpoint';
+import { APP_VERSION } from '../../../src/version';
+import { getAIRequestHeaders } from '../../../src/worker/agent/ai-request-headers';
 import { ResponsesClient } from '../../../src/worker/agent/responses-client';
 import { AGENT_TOOLS, parseToolArguments } from '../../../src/worker/agent/tools';
 import { aiConfig, functionCall, responseObject, sse } from './responses-fixtures';
@@ -10,6 +12,24 @@ const request = { input: [{ role: 'user' as const, content: 'Inspect' }], instru
 afterEach(() => { vi.restoreAllMocks(); vi.useRealTimers(); });
 
 describe('Responses protocol and execution boundary', () => {
+  it('returns fresh default AI request headers with the current app version', () => {
+    const first = getAIRequestHeaders();
+    const second = getAIRequestHeaders();
+    expect(first).toEqual({ 'User-Agent': `CloudSSH/${APP_VERSION}` });
+    expect(second).toEqual(first);
+    expect(second).not.toBe(first);
+  });
+
+  it.each(['checkpoint', 'memory'] as const)('identifies CloudSSH on %s requests', async purpose => {
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(responseObject('ok')));
+    await new ResponsesClient(aiConfig).create(
+      { ...request, purpose, stream: false, tools: undefined }, new AbortController().signal,
+    );
+    const headers = new Headers(fetch.mock.calls[0][1]?.headers);
+    expect(headers.get('User-Agent')).toBe(`CloudSSH/${APP_VERSION}`);
+    expect(headers.has('x-opencode-session')).toBe(false);
+  });
+
   it('preserves safe incomplete metadata even when a checkpoint rejects the response before text parsing', async () => {
     const body = { ...responseObject('limited', 'SECRET_PARTIAL'), status: 'incomplete',
       incomplete_details: { reason: 'max_output_tokens', secret: 'SECRET_REASON' },
@@ -92,6 +112,42 @@ describe('Responses protocol and execution boundary', () => {
     expect(mock).toHaveBeenCalledWith(aiConfig.base_url + '/responses', expect.objectContaining({ redirect: 'manual' }));
   });
 
+  it.each([
+    { details: { cached_tokens: 0 }, expected: 0 },
+    { details: { cached_tokens: 80 }, expected: 80 },
+    { details: undefined, expected: undefined },
+    { details: 'malformed', expected: undefined },
+    { details: { cached_tokens: -1 }, expected: undefined },
+    { details: { cached_tokens: 0.5 }, expected: undefined },
+    { details: { cached_tokens: 101 }, expected: undefined },
+    { details: { cached_tokens: '0' }, expected: undefined },
+  ])('reports cache tokens only for valid counters ($details)', async ({ details, expected }) => {
+    const fixture = responseObject('resp_usage');
+    const response = { ...fixture, usage: { ...fixture.usage, input_tokens_details: details } };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed', response }]));
+    const result = await new ResponsesClient(aiConfig).create(request, new AbortController().signal);
+    expect(result.usage?.input_tokens).toBe(100);
+    expect(result.usage?.input_tokens_details?.cached_tokens).toBe(expected);
+  });
+
+  it.each([
+    { input: undefined, cached: 80, budget: 0 },
+    { input: undefined, cached: 0, budget: 0 },
+    { input: '100', cached: 80, budget: 0 },
+    { input: -1, cached: 0, budget: 0 },
+    { input: 10.5, cached: 11, budget: 11 },
+    { input: 100.1, cached: 0, budget: 100 },
+    { input: 10_000_001, cached: 80, budget: 0 },
+  ])('excludes invalid cache denominators without losing general usage: %j', async ({ input, cached, budget }) => {
+    const fixture = responseObject('resp_usage');
+    const usage = { ...fixture.usage, input_tokens: input, input_tokens_details: { cached_tokens: cached } };
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ ...fixture, usage }));
+    const result = await new ResponsesClient(aiConfig).create(request, new AbortController().signal);
+    expect(result.usage?.input_tokens_details).toBeUndefined();
+    expect(result.usage?.input_tokens).toBe(budget);
+    expect(result.usage?.output_tokens).toBe(20);
+  });
+
   it.each(['response.incomplete', 'response.failed', 'error'])('does not accept %s as successful output', async type => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type, response: { status: 'incomplete' } }]));
     await expect(new ResponsesClient(aiConfig).create(request, new AbortController().signal)).rejects.toThrow();
@@ -156,10 +212,10 @@ describe('Responses protocol and execution boundary', () => {
 
   it('never sends storage/chaining overrides supplied at runtime', async () => {
     const mock = vi.spyOn(globalThis, 'fetch').mockResolvedValue(sse([{ type: 'response.completed', response: responseObject('resp_1') }]));
-    await new ResponsesClient(aiConfig).create({ ...request, store: true, previous_response_id: 'ignored' } as any, new AbortController().signal);
+    await new ResponsesClient(aiConfig).create({ ...request, store: true, truncation: 'auto', previous_response_id: 'ignored' } as any, new AbortController().signal);
     const sent = JSON.parse(mock.mock.calls[0][1]?.body as string);
     expect(sent.store).toBe(false);
-    expect(sent.truncation).toBe('disabled');
+    expect(sent).not.toHaveProperty('truncation');
     expect(sent).not.toHaveProperty('previous_response_id');
   });
 
@@ -247,7 +303,11 @@ describe('Responses protocol and execution boundary', () => {
     const pending = new ResponsesClient(aiConfig).create(request, new AbortController().signal);
     await vi.advanceTimersByTimeAsync(3000);
     expect((await pending).id).toBe('resp_1');
-    const keys = mock.mock.calls.map(([, init]) => ((init?.headers ?? {}) as Record<string, string>)['Idempotency-Key']);
+    const keys = mock.mock.calls.map(([, init]) => {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('User-Agent')).toBe(`CloudSSH/${APP_VERSION}`);
+      return headers.get('Idempotency-Key');
+    });
     expect(keys).toHaveLength(3); expect(new Set(keys).size).toBe(1);
   });
 

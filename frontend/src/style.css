@@ -1154,8 +1154,18 @@ select optgroup {
   font-size: 10px;
 }
 
-/* 消息入场：一次性弹簧上浮，恢复会话草稿批量渲染同样适用 */
-.agent-message {
+/* 切换会话只淡入内容，面板外壳与工具栏保持原位。 */
+.agent-panel--resume #agent-messages {
+  animation: agent-tab-resume var(--motion-fast) ease-out;
+}
+
+@keyframes agent-tab-resume {
+  from { opacity: 0.55; }
+  to { opacity: 1; }
+}
+
+/* 消息入场：切回标签时不重放历史消息动画。 */
+.agent-message--enter {
   animation: agent-msg-in var(--motion-normal) var(--spring-ease-gentle) backwards;
 }
 
@@ -1171,7 +1181,8 @@ select optgroup {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .agent-message {
+  .agent-panel--resume #agent-messages,
+  .agent-message--enter {
     animation: none;
   }
 }
@@ -1468,6 +1479,12 @@ select optgroup {
 
 .server-card-actions {
   margin-top: auto;
+}
+
+.server-card-meta-row > :first-child,
+.server-card-region-row > :first-child {
+  flex: 0 0 auto;
+  white-space: nowrap;
 }
 
 /* 悬停反馈必须压过组件变体预设（data-component-card 的静态 border/shadow
@@ -3875,6 +3892,11 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   transition-timing-function: var(--spring-ease);
 }
 
+/* SSH 助手还需让出 h-9 标签栏：多连接时可直接切换，单连接时可点击「+」。 */
+body:has(#tab-bar > .tab-item) #agent-panel {
+  --drawer-top: calc(4rem + 2.25rem);
+}
+
 /* 自定义命令抽屉的遮罩同样让出顶栏，否则它会吃掉顶栏切换器的点击。 */
 #snippet-panel-backdrop {
   top: var(--drawer-top);
@@ -3995,7 +4017,12 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   background: var(--warning);
   border-radius: 9999px;
   width: 100%;
-  transition: width 3s linear;
+  transform-origin: left;
+  animation: agent-confirm-countdown 3s linear forwards;
+}
+
+@keyframes agent-confirm-countdown {
+  to { transform: scaleX(0); }
 }
 
 /* ========== Agent Markdown Content (themed) ==========
@@ -4293,6 +4320,92 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
 #agent-input::placeholder {
   color: var(--on-surface-variant);
   opacity: 0.7;
+}
+
+/* Persistent prompt cache status below (never inside) the composer controls. */
+.agent-cache-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 20px;
+  margin-top: 6px;
+}
+.agent-cache-usage {
+  color: var(--on-surface-variant);
+  font-size: 11px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.agent-cache-usage--idle {
+  opacity: 0.65;
+}
+.agent-cache-details-btn:not([hidden]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--on-surface-variant);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease, background-color 0.15s ease;
+}
+.agent-cache-details-btn:hover,
+.agent-cache-details-btn[aria-expanded='true'] {
+  color: var(--on-surface);
+  background: var(--bg-elevated, var(--bg-surface));
+}
+.agent-cache-details-btn .material-symbols-outlined {
+  font-size: 14px;
+}
+.agent-cache-details:not([hidden]) {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  width: min(260px, 100%);
+  padding: 10px 12px;
+  border-radius: var(--control-radius, 10px);
+  border: 1px solid var(--border-strong, var(--border));
+  background: var(--bg-elevated, var(--bg-surface, var(--bg)));
+  color: var(--on-surface);
+  box-shadow: var(--shadow-modal, 0 10px 28px rgba(0, 0, 0, 0.45));
+  -webkit-backdrop-filter: var(--app-modal-filter, none);
+  backdrop-filter: var(--app-modal-filter, none);
+  font-size: 11.5px;
+  line-height: 1.5;
+  font-variant-numeric: tabular-nums;
+}
+.agent-cache-details-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+}
+.agent-cache-details-row + .agent-cache-details-row {
+  margin-top: 3px;
+}
+.agent-cache-details-row--strong .agent-cache-details-value {
+  color: var(--accent, var(--primary));
+  font-weight: 600;
+}
+.agent-cache-details-label {
+  color: var(--on-surface-variant);
+}
+.agent-cache-details-value {
+  text-align: right;
+  white-space: nowrap;
+}
+.agent-cache-details-divider {
+  height: 1px;
+  margin: 6px 0;
+  background: var(--border);
 }
 
 /* Agent send button */
@@ -4964,11 +5077,6 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
     padding: 14px !important;
   }
 
-  .server-card-meta-row > :first-child,
-  .server-card-region-row > :first-child {
-    flex: 0 0 auto;
-  }
-
   .server-card-region-row {
     flex-wrap: wrap;
   }
@@ -5138,8 +5246,8 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   }
 
   #tab-bar {
-    height: 38px;
-    min-height: 38px;
+    height: 44px;
+    min-height: 44px;
     padding-left: max(4px, env(safe-area-inset-left));
     padding-right: max(4px, env(safe-area-inset-right));
   }
@@ -5297,15 +5405,20 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
     font-size: 19px;
   }
 
+  body:has(#tab-bar > .tab-item) #agent-panel {
+    --drawer-top: calc(48px + 44px);
+  }
+
   #agent-panel {
+    --drawer-top: 48px;
     position: fixed;
-    top: 48px;
+    top: calc(var(--visual-viewport-offset-top) + var(--drawer-top));
     right: 0;
     bottom: 0;
     left: 0;
     z-index: 80;
     width: 100% !important;
-    height: calc(var(--visual-viewport-height) - 48px);
+    height: calc(var(--visual-viewport-height) - var(--drawer-top));
     max-width: none !important;
     min-width: 0;
     border-left: 0;
@@ -5463,7 +5576,6 @@ html[data-ui-motion="none"] :is(.flicker, .scanlines, .scanline) {
   [data-sftp-transfer-cancel-btn] { min-width: 44px; min-height: 44px; }
   .tab-close,
   .tab-new-btn { min-width: 44px; }
-  #tab-bar { min-height: 44px; height: 44px; }
   .tab-item,
   .tab-close,
   .tab-new-btn { min-height: 44px; }
@@ -6139,3 +6251,306 @@ html[data-rdp-entry] #app-loading { display: none; }
 }
 
 
+
+.pwa-install-auth:not([hidden]) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  margin: 16px auto 0;
+  padding: 0 14px;
+  border-radius: var(--control-radius);
+  color: var(--accent);
+  background: var(--accent-bg);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.pwa-install-auth .material-symbols-outlined { font-size: 18px; }
+.pwa-guide { --app-modal-width: 24rem; }
+.pwa-guide img { border-radius: 10px; }
+.pwa-guide .app-modal__close { width: 44px; height: 44px; }
+.pwa-guide ol {
+  display: grid;
+  gap: 14px;
+  padding: 20px 0 20px 1.5rem;
+  list-style: decimal;
+  line-height: 1.6;
+}
+.pwa-guide li { padding-inline-start: 4px; }
+.pwa-guide li::marker { color: var(--accent); font-weight: 700; }
+.pwa-guide p {
+  padding-top: 12px;
+  border-top: 1px solid var(--app-modal-bar-edge);
+  color: var(--on-surface-variant);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+/* ==================== 服务器到期与续费提醒 ==================== */
+.server-expiry-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
+  padding: 10px 14px;
+  border-radius: var(--card-radius);
+  border: 1px solid color-mix(in srgb, var(--warning, #f59e0b) 55%, var(--border));
+  background: color-mix(in srgb, var(--warning, #f59e0b) 10%, var(--bg-surface));
+  color: var(--on-surface);
+}
+.server-expiry-banner.hidden {
+  display: none;
+}
+.server-expiry-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.server-expiry-banner-icon {
+  font-size: 18px;
+  color: var(--warning, #f59e0b);
+  flex-shrink: 0;
+}
+.server-expiry-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.server-expiry-filter-active {
+  border-color: var(--accent);
+  background: var(--accent-bg);
+  color: var(--accent);
+}
+
+/* 卡片差异化高亮：手动到期/已过期 vs 自动续期扣费提醒 */
+.server-card--expiry-expired,
+html[data-component-card] .server-card.server-card--expiry-expired {
+  border-color: color-mix(in srgb, var(--error) 75%, var(--border));
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px color-mix(in srgb, var(--error) 30%, transparent);
+}
+.server-card--expiry-soon,
+html[data-component-card] .server-card.server-card--expiry-soon {
+  border-color: color-mix(in srgb, var(--warning, #f59e0b) 75%, var(--border));
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px color-mix(in srgb, var(--warning, #f59e0b) 28%, transparent);
+}
+.server-card--expiry-auto,
+html[data-component-card] .server-card.server-card--expiry-auto {
+  border-color: color-mix(in srgb, var(--accent-secondary, var(--accent)) 70%, var(--border));
+  box-shadow:
+    var(--shadow-card),
+    0 0 0 1px color-mix(in srgb, var(--accent-secondary, var(--accent)) 24%, transparent);
+}
+
+.server-expiry-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: var(--control-radius);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.server-expiry-badge--expired {
+  color: var(--error);
+  background: color-mix(in srgb, var(--error) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--error) 45%, transparent);
+}
+.server-expiry-badge--soon {
+  color: var(--warning, #d97706);
+  background: color-mix(in srgb, var(--warning, #f59e0b) 15%, transparent);
+  border: 1px solid color-mix(in srgb, var(--warning, #f59e0b) 48%, transparent);
+}
+.server-expiry-badge--auto {
+  color: var(--accent-secondary, var(--accent));
+  background: color-mix(in srgb, var(--accent-secondary, var(--accent)) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent-secondary, var(--accent)) 45%, transparent);
+}
+.server-expiry-auto-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  border-radius: var(--control-radius);
+  font-size: 9px;
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+/* 添加/编辑服务器弹窗内的到期字段区（Linux & Windows 共享） */
+.server-expiry-section {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.server-expiry-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text-muted);
+}
+.server-expiry-date-row {
+  display: flex;
+  align-items: center;
+  gap: 8px 12px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.server-expiry-date-input {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  border: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  padding: 4px 8px;
+}
+.server-expiry-auto-row {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  min-width: 0;
+}
+.server-expiry-auto-row.hidden {
+  display: none;
+}
+.server-expiry-switch-label {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--on-surface);
+  cursor: pointer;
+  user-select: none;
+}
+.server-expiry-switch-text {
+  font-weight: 600;
+  color: var(--text-muted);
+}
+.server-expiry-switch-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  margin: 0;
+  cursor: pointer;
+  z-index: 1;
+}
+.server-expiry-switch-track {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: color-mix(in srgb, var(--on-surface) 12%, var(--bg-elevated));
+  transition:
+    background-color var(--motion-fast) ease,
+    border-color var(--motion-fast) ease;
+  flex-shrink: 0;
+}
+.server-expiry-switch-thumb {
+  width: 14px;
+  height: 14px;
+  border-radius: 999px;
+  background: var(--text-muted);
+  transform: translateX(0);
+  transition:
+    transform var(--motion-fast) ease,
+    background-color var(--motion-fast) ease;
+}
+.server-expiry-switch-input:checked + .server-expiry-switch-track {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+.server-expiry-switch-input:checked + .server-expiry-switch-track .server-expiry-switch-thumb {
+  background: var(--on-accent);
+  transform: translateX(16px);
+}
+.server-expiry-switch-input:focus-visible + .server-expiry-switch-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+@media (prefers-reduced-motion: reduce) {
+  .server-expiry-switch-track,
+  .server-expiry-switch-thumb {
+    transition: none;
+  }
+}
+.server-expiry-cycle-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.server-expiry-cycle-group.hidden {
+  display: none;
+}
+
+/* 账户级到期提醒设置弹窗 */
+.expiry-reminder-top-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 12px;
+}
+@media (min-width: 520px) {
+  .expiry-reminder-top-grid {
+    grid-template-columns: 1.5fr 1fr;
+  }
+}
+.expiry-reminder-select {
+  border: 1px solid var(--border-strong);
+  border-bottom: 1px solid var(--border-strong);
+  padding: 6px 8px;
+}
+.expiry-reminder-channel-box {
+  padding: 12px;
+  border-radius: var(--control-radius);
+  border: 1px solid var(--border);
+  background: color-mix(in srgb, var(--bg-elevated) 70%, transparent);
+}
+.expiry-reminder-channel-box.hidden {
+  display: none;
+}
+.expiry-reminder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 10px;
+  padding-top: 4px;
+}
+.expiry-reminder-actions button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+@media (max-width: 520px) {
+  .expiry-reminder-actions {
+    flex-direction: column-reverse;
+  }
+  .expiry-reminder-actions button {
+    width: 100%;
+    min-height: 44px;
+  }
+}

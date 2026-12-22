@@ -3,6 +3,7 @@ import { isHostKeyFingerprint, type LegacyRsaRetry, MAX_KNOWN_HOST_IDENTITY_LENG
 import { normalizeHostKeyType } from '../ssh/algorithms';
 import { ADMIN_BINDING_KEY, ADMIN_BINDING_PATH, handleAdminBindingStore, readAdminBinding, validGitHubId } from './admin-binding-state';
 import { McpConfigError, McpStore } from './mcp-store';
+import { ExpiryStore } from './expiry-store';
 import { RdpStore } from './rdp-store';
 import { RdpDevices } from './rdp-devices';
 import { executionName } from './mcp-auth';
@@ -33,6 +34,7 @@ import {
   type SSHConnectionConfig,
   type SSHJumpHostConfig,
 } from '../types';
+import { parseServerExpiryInput, type ServerExpiry } from '../server-expiry-schema';
 import { CF_ACCESS_USER_GITHUB_ID, LOCAL_ADMIN_GITHUB_ID, getAccessUserRouteKey } from './auth';
 import { inferLocationHint } from './ip-geo';
 import { isDetectedOS } from './os-detect';
@@ -40,9 +42,6 @@ import { deserializeServerRow, parseStoredServerTags, serializeServerTags } from
 import { isValidTunnelHostname } from './tunnel-stream';
 import { extractPrivateKeyAndCertificate } from '../ssh/user-cert';
 import { sanitizeTeamName } from './cf-ssh-ca';
-import { type MobileGrant, mobileError, mobileJSON } from './mobile-authority';
-import { mobileSSHAvailability, mobileSSHRevision, mobileSSHSnapshot, type MobileSSHRow, sealMobileSSH } from './mobile-direct-ssh';
-import { mobileHash } from './mobile-auth-proof';
 
 const AUTH_METHODS = new Set(['password', 'publickey', 'none']);
 const MAX_JUMP_HOSTS = 3;
@@ -152,7 +151,7 @@ type JumpRow = {
 };
 type ServerNameRow = { name: string };
 
-function formatServerResponse(row: ServerRow) {
+function formatServerResponse(row: ServerRow, expiry?: ServerExpiry | null) {
   const { cf_access_client_secret: _unused, ...base } = deserializeServerRow(row) as Record<
     string,
     unknown
@@ -168,6 +167,7 @@ function formatServerResponse(row: ServerRow) {
     cf_access_client_id: row.cf_access_client_id || null,
     has_cf_access_client_secret: Boolean(row.has_cf_access_client_secret),
     cf_ssh_ca_team: row.cf_ssh_ca_team || null,
+    ...(expiry ? { expiry } : {}),
   };
 }
 
@@ -221,6 +221,8 @@ export class UserDBDO {
   private derivedKeyCache = new Map<number, Promise<CryptoKey>>();
   private memoryStore!: ServerMemoryStore;
   private memoryRun: Promise<void> | null = null;
+  private expiryStore!: ExpiryStore;
+  private expiryRun: Promise<void> | null = null;
 
   constructor(state: DurableObjectState, env: Env) {
     this.env = env;
@@ -240,33 +242,47 @@ export class UserDBDO {
 
   private initializeStores(): void {
     this.initSchema();
+    const runTransaction = <T>(callback: () => T): T =>
+      typeof this.mcpState.storage.transactionSync === 'function'
+        ? this.mcpState.storage.transactionSync(callback)
+        : callback();
     this.mcpStore = new McpStore(this.db,
       (value, userId) => this.encryptCredential(value, userId),
       (value, userId) => this.decryptCredential(value, userId));
     this.memoryStore = new ServerMemoryStore(this.db,
-      callback => typeof this.mcpState.storage.transactionSync === 'function'
-        ? this.mcpState.storage.transactionSync(callback) : callback(),
+      runTransaction,
       (value, userId) => this.encryptCredential(value, userId),
       (value, userId) => this.decryptCredential(value, userId),
       async at => { await this.scheduleMcpAlarm(at); });
+    this.expiryStore = new ExpiryStore(this.db,
+      runTransaction,
+      (value, userId) => this.encryptCredential(value, userId),
+      (value, userId) => this.decryptCredential(value, userId),
+      async () => { await this.scheduleMcpAlarm(); });
     this.initialized = true;
   }
 
   async alarm(): Promise<void> {
     if (!this.initialized) return;
     if (!this.memoryRun) this.memoryRun = this.processMemoryTask().finally(() => { this.memoryRun = null; });
-    try { await this.memoryRun; }
+    if (!this.expiryRun) {
+      this.expiryRun = this.expiryStore.processDueReminders().catch(() => {
+        console.error('[UserDB] expiry reminder processing failed');
+      }).finally(() => { this.expiryRun = null; });
+    }
+    try { await Promise.allSettled([this.memoryRun, this.expiryRun]); }
     finally { await this.scheduleMcpAlarm(); }
   }
 
-  /** Keep the earliest memory or activity deadline; no second background queue. */
+  /** Keep the earliest memory, activity, or expiry-reminder deadline; no second background queue. */
   private scheduleMcpAlarm(memoryDue?: number): Promise<void> {
     const work = async () => {
       const storage = this.mcpState.storage;
       const cleanupDue = this.mcpStore.cleanup();
+      const expiryDue = this.expiryStore.nextAlarmAt();
       if (typeof storage.setAlarm !== 'function') return;
       const current = typeof storage.getAlarm === 'function' ? await storage.getAlarm() : null;
-      const due = [cleanupDue, memoryDue, current].filter((value): value is number => value != null);
+      const due = [cleanupDue, memoryDue, expiryDue, current].filter((value): value is number => value != null);
       if (due.length) await storage.setAlarm(Math.max(Date.now() + 1, Math.min(...due)));
     };
     const scheduled = this.alarmSchedule.then(work);
@@ -590,6 +606,7 @@ export class UserDBDO {
             return binding ? binding.revision === revision && String(binding.githubId) === route : revision === '-';
           },
           (token, userId) => this.findSessionUser(token)?.id === userId,
+          this.expiryStore,
         );
         return await this.rdpStore.handle(request);
       }
@@ -645,22 +662,6 @@ export class UserDBDO {
       }
       if (path === '/internal/session/delete' && request.method === 'POST') {
         return await this.handleSessionDelete(request);
-      }
-
-      if (path === '/internal/mobile/me' && request.method === 'POST') {
-        const { userId } = await request.json<{ userId: number }>();
-        const user = Number.isSafeInteger(userId) && userId > 0
-          ? this.one<{ username: string }>('SELECT username FROM users WHERE id=?', userId) : null;
-        return user ? mobileJSON({ username: user.username.slice(0, 160) }) : mobileError('unauthorized', 401);
-      }
-      if (path === '/internal/mobile/servers' && request.method === 'POST') {
-        return await this.handleMobileServers(request);
-      }
-      if (path === '/internal/mobile/edit-server' && request.method === 'POST') {
-        return await this.handleMobileServerEdit(request);
-      }
-      if (path === '/internal/mobile/record-server' && request.method === 'POST') {
-        return await this.handleMobileServerConnected(request);
       }
 
       // --- 服务器 CRUD ---
@@ -900,6 +901,23 @@ export class UserDBDO {
         return await this.handleGetAIConfigDecrypted(userId);
       }
 
+      // --- 服务器到期提醒配置 ---
+      if (path === '/internal/expiry-reminders' && request.method === 'GET') {
+        const userIdStr = url.searchParams.get('user_id');
+        if (!userIdStr) return Response.json({ error: 'Missing user_id' }, { status: 400 });
+        const userId = parseInt(userIdStr, 10);
+        if (isNaN(userId)) return Response.json({ error: 'Invalid user_id' }, { status: 400 });
+        return Response.json(this.expiryStore.getSettingsSummary(userId), {
+          headers: { 'Cache-Control': 'no-store' },
+        });
+      }
+      if (path === '/internal/expiry-reminders' && request.method === 'PUT') {
+        return await this.handlePutExpiryReminders(request);
+      }
+      if (path === '/internal/expiry-reminders/test' && request.method === 'POST') {
+        return await this.handleTestExpiryReminders(request);
+      }
+
       return Response.json({ error: 'Not Found' }, { status: 404 });
     } catch {
       console.error('[UserDB] request failed');
@@ -921,6 +939,7 @@ export class UserDBDO {
       'rdp_card_metadata', 'rdp_profile_options', 'rdp_profiles',
       'agent_pending_distillations', 'agent_knowledge_meta', 'agent_memory_state',
       'mcp_activity', 'mcp_configs', 'mcp_tokens', 'sessions', 'server_work_logs', 'server_knowledge',
+      'server_expiry', 'expiry_reminder_settings',
       'ssh_shares', 'servers', 'credentials', 'user_themes', 'user_mobile_shortcuts', 'known_hosts', 'ai_configs', 'command_snippets',
     ]) {
       if (this.one('SELECT name FROM sqlite_master WHERE type=\'table\' AND name=?', table)) {
@@ -1203,16 +1222,6 @@ export class UserDBDO {
 
   // ==================== 服务器 CRUD ====================
 
-  private readonly mobileSSHSelect = `SELECT s.id, s.user_id, s.name, s.host, s.port, s.username,
-      CASE WHEN s.credential_id IS NOT NULL THEN COALESCE(c.kind, s.auth_method) ELSE s.auth_method END AS auth_method,
-      CASE WHEN s.credential_id IS NOT NULL THEN COALESCE(c.credential, '') ELSE s.credential END AS credential,
-      s.credential_id, c.updated_version AS credential_version,
-      s.transport_type, s.jump_server_id, s.cf_ssh_ca_team, s.tags, s.os, k.fingerprint, s.last_connected_at
-      FROM servers s
-      LEFT JOIN credentials c ON c.id=s.credential_id AND c.user_id=s.user_id
-      LEFT JOIN known_hosts k ON k.user_id=s.user_id AND k.host=s.host AND k.port=s.port
-      WHERE s.user_id=?`;
-
   private readonly serverSelect = `SELECT s.id, s.user_id, s.name, s.host, s.port, s.username, s.auth_method,
       s.credential_id, c.name AS credential_name,
       s.region, s.inferred_hint, s.tags, s.os, s.jump_server_id,
@@ -1221,100 +1230,6 @@ export class UserDBDO {
       s.cf_ssh_ca_team, s.last_connected_at, s.created_at, s.updated_at
       FROM servers s LEFT JOIN credentials c ON c.id = s.credential_id AND c.user_id = s.user_id`;
 
-  private async handleMobileServers(request: Request): Promise<Response> {
-    const body = await request.json<{
-      userId: number; after?: number; afterTime?: number; order?: 'name' | 'recent' | null;
-      query?: string | null; origin?: string; grant?: MobileGrant;
-    }>();
-    const { userId } = body;
-    if (!Number.isSafeInteger(userId) || userId < 1) return mobileError('unauthorized', 401);
-    const select = this.mobileSSHSelect;
-    if (!body.grant) {
-      const after = body.after ?? null;
-      const search = body.query
-        ? `AND (instr(lower(s.name), lower(?)) > 0 OR instr(lower(s.host), lower(?)) > 0 OR EXISTS (
-             SELECT 1 FROM json_each(CASE WHEN json_valid(s.tags) THEN s.tags ELSE '[]' END) AS tag
-             WHERE tag.type = 'text' AND instr(lower(tag.value), lower(?)) > 0))`
-        : '';
-      const filters = body.query ? [body.query, body.query, body.query] : [];
-      type DirectoryRow = MobileSSHRow & { last_connected_at: number | null };
-      let rows: DirectoryRow[];
-      if (body.order === 'name') {
-        const anchor = after === null ? null : this.one<{ name: string }>('SELECT name FROM servers WHERE user_id=? AND id=?', userId, after);
-        if (after !== null && !anchor) return mobileError('server_changed', 409);
-        rows = this.query<DirectoryRow>(`${select} ${search}
-          AND (? IS NULL OR (s.name COLLATE NOCASE, s.id) > (?, ?)) ORDER BY s.name COLLATE NOCASE, s.id LIMIT 41`,
-        userId, ...filters, after, anchor?.name ?? null, after);
-      } else if (body.order === 'recent') {
-        rows = this.query<DirectoryRow>(`${select} ${search}
-          AND (? IS NULL OR (COALESCE(s.last_connected_at, 0), s.id) < (?, ?))
-          ORDER BY COALESCE(s.last_connected_at, 0) DESC, s.id DESC LIMIT 41`,
-        userId, ...filters, after, body.afterTime ?? null, after);
-      } else {
-        rows = this.query<DirectoryRow>(`${select} ${search} AND (? IS NULL OR s.id < ?) ORDER BY s.id DESC LIMIT 41`,
-          userId, ...filters, after, after);
-      }
-      const servers = await Promise.all(rows.slice(0, 40).map(async (row) => ({
-        id: row.id, name: row.name, host: row.host, port: row.port, authMethod: row.auth_method,
-        tags: parseStoredServerTags(row.tags), os: row.os, lastConnectedAtMS: row.last_connected_at,
-        status: mobileSSHAvailability(row), revision: await mobileSSHRevision(row),
-        editRevision: await mobileHash(JSON.stringify([row.name, row.tags])),
-      })));
-      const last = rows.length > 40 ? servers.at(-1) : undefined;
-      if (body.order === 'recent') {
-        return mobileJSON({ servers, nextCursor: null, nextRecentCursor: last ? `${last.lastConnectedAtMS ?? 0}.${last.id}` : null });
-      }
-      return mobileJSON({ servers, nextCursor: last?.id ?? null });
-    }
-    const { grant, origin } = body;
-    if (!origin || grant.userId !== userId || grant.expiresAtMS <= Date.now()) {
-      return mobileError('unauthorized', 401);
-    }
-    const load = () => this.one<MobileSSHRow>(`${select} AND s.id=?`, userId, grant.serverId);
-    const row = load();
-    if (!row) return mobileError('not_found', 404);
-    const status = mobileSSHAvailability(row);
-    if (status !== 'ready') return mobileError(status, 409);
-    const snapshot = mobileSSHSnapshot(row);
-    if (await mobileSSHRevision(row) !== grant.revision) return mobileError('server_changed', 409);
-    const secret = row.auth_method === 'password' ? await this.decryptCredential(row.credential, userId) : null;
-    const result = await sealMobileSSH(origin, grant, row, secret);
-    const latest = load();
-    if (!latest || mobileSSHSnapshot(latest) !== snapshot || grant.expiresAtMS <= Date.now()) {
-      return mobileError('server_changed', 409);
-    }
-    return mobileJSON(result);
-  }
-
-  private async handleMobileServerConnected(request: Request): Promise<Response> {
-    const { userId, serverId, revision } = await request.json<{ userId: number; serverId: number; revision: string }>();
-    const load = () => this.one<MobileSSHRow>(`${this.mobileSSHSelect} AND s.id=?`, userId, serverId);
-    const row = load();
-    if (!row || mobileSSHAvailability(row) !== 'ready' || await mobileSSHRevision(row) !== revision) {
-      return mobileError('server_changed', 409);
-    }
-    const latest = load();
-    if (!latest || mobileSSHSnapshot(latest) !== mobileSSHSnapshot(row)) return mobileError('server_changed', 409);
-    const updated = this.one<{ time: number }>(`UPDATE servers SET last_connected_at = MAX(COALESCE(last_connected_at, 0), ?)
-      WHERE user_id=? AND id=? RETURNING last_connected_at AS time`, Date.now(), userId, serverId);
-    return updated ? mobileJSON({ lastConnectedAtMS: updated.time }) : mobileError('server_changed', 409);
-  }
-
-  private async handleMobileServerEdit(request: Request): Promise<Response> {
-    const { userId, serverId, editRevision, name, tags } = await request.json<{
-      userId: number; serverId: number; editRevision: string; name: string; tags: string[];
-    }>();
-    const current = this.one<{ name: string; tags: string }>('SELECT name, tags FROM servers WHERE id=? AND user_id=?', serverId, userId);
-    if (!current) return mobileError('not_found', 404);
-    if (await mobileHash(JSON.stringify([current.name, current.tags])) !== editRevision) return mobileError('server_changed', 409);
-    // This endpoint changes only two display fields; an interleaved write to either field
-    // or deletion cannot be overwritten by stale mobile state. Changes to secrets are untouched.
-    const updated = this.one(`UPDATE servers SET name=?, tags=?, updated_at=datetime('now')
-      WHERE id=? AND user_id=? AND name=? AND tags IS ? RETURNING id`,
-      name, serializeServerTags(tags), serverId, userId, current.name, current.tags);
-    return updated ? mobileJSON({}) : mobileError('server_changed', 409);
-  }
-
   private handleGetServers(userId: number): Response {
     const rows = this.query<ServerRow>(
       `${this.serverSelect}
@@ -1322,10 +1237,14 @@ export class UserDBDO {
        ORDER BY (s.last_connected_at IS NULL) ASC, s.last_connected_at DESC, s.updated_at DESC`,
       userId
     );
+    const expiryMap = this.expiryStore.getMapForUser(userId, 'ssh');
 
-    return Response.json(rows.map((row) => formatServerResponse(row)), {
-      headers: { 'Cache-Control': 'private, no-store' },
-    });
+    return Response.json(
+      rows.map((row) => formatServerResponse(row, expiryMap.get(String(row.id)) ?? null)),
+      {
+        headers: { 'Cache-Control': 'private, no-store' },
+      }
+    );
   }
 
   private validateJumpChain(
@@ -1416,7 +1335,17 @@ export class UserDBDO {
       cf_access_client_id?: string;
       cf_access_client_secret?: string;
       cf_ssh_ca_team?: string | null;
+      expiry?: unknown;
     }>();
+
+    let parsedExpiry: ServerExpiry | null | undefined;
+    if (body.expiry !== undefined) {
+      const expiryResult = parseServerExpiryInput(body.expiry);
+      if (!expiryResult.ok) {
+        return Response.json({ error: expiryResult.error }, { status: 400 });
+      }
+      parsedExpiry = expiryResult.value;
+    }
 
     if (typeof body.credential === 'string' && new TextEncoder().encode(body.credential).length > CREDENTIAL_PRIVATE_KEY_MAX_BYTES) {
       return Response.json({ error: '认证凭据内容超出大小限制' }, { status: 400 });
@@ -1580,9 +1509,15 @@ export class UserDBDO {
       `${this.serverSelect} WHERE s.user_id = ? ORDER BY s.id DESC LIMIT 1`,
       body.user_id
     );
+    let savedExpiry: ServerExpiry | null = null;
+    if (rows[0] && parsedExpiry !== undefined) {
+      this.expiryStore.upsert(body.user_id, 'ssh', String(rows[0].id), parsedExpiry);
+      savedExpiry = this.expiryStore.getOne(body.user_id, 'ssh', String(rows[0].id));
+      await this.expiryStore.notifyScheduleChanged();
+    }
 
     // DEBUG_MODE 开启时，在响应中附带调试信息
-    const server = formatServerResponse(rows[0]);
+    const server = formatServerResponse(rows[0], savedExpiry);
     if (this.env.DEBUG_MODE === 'true') {
       return Response.json({ ...server, _debug: inferDebug }, { status: 201 });
     }
@@ -1607,7 +1542,17 @@ export class UserDBDO {
       cf_access_client_id?: string;
       cf_access_client_secret?: string | null;
       cf_ssh_ca_team?: string | null;
+      expiry?: unknown;
     }>();
+
+    let parsedExpiry: ServerExpiry | null | undefined;
+    if (body.expiry !== undefined) {
+      const expiryResult = parseServerExpiryInput(body.expiry);
+      if (!expiryResult.ok) {
+        return Response.json({ error: expiryResult.error }, { status: 400 });
+      }
+      parsedExpiry = expiryResult.value;
+    }
 
     if (typeof body.credential === 'string' && new TextEncoder().encode(body.credential).length > CREDENTIAL_PRIVATE_KEY_MAX_BYTES) {
       return Response.json({ error: '认证凭据内容超出大小限制' }, { status: 400 });
@@ -1939,9 +1884,22 @@ export class UserDBDO {
       }
     }
 
+    if (parsedExpiry !== undefined) {
+      this.expiryStore.upsert(body.user_id, 'ssh', String(serverId), parsedExpiry);
+      if (updates.length === 0) {
+        this.db.exec(
+          "UPDATE servers SET updated_at = datetime('now') WHERE id = ? AND user_id = ?",
+          serverId,
+          body.user_id
+        );
+      }
+      await this.expiryStore.notifyScheduleChanged();
+    }
+
     const row = this.query<ServerRow>(`${this.serverSelect} WHERE s.id = ?`, serverId);
+    const savedExpiry = this.expiryStore.getOne(body.user_id, 'ssh', String(serverId));
     if (pool) await this.invalidateMcpPool(pool, serverId);
-    return Response.json(formatServerResponse(row[0]));
+    return Response.json(formatServerResponse(row[0], savedExpiry));
   }
 
   private async handleDeleteServer(serverId: number, request: Request): Promise<Response> {
@@ -1986,11 +1944,13 @@ export class UserDBDO {
     // known_hosts (other entries may use them) and terminal share audit metadata.
     const pool = this.mcpState.storage.transactionSync(() => {
       this.memoryStore.cleanup(serverId, ownerUserId);
+      this.expiryStore.delete(ownerUserId, 'ssh', String(serverId));
       this.db.exec('DELETE FROM servers WHERE id = ? AND user_id = ?', serverId, ownerUserId);
       this.mcpStore.pruneMissingServers(ownerUserId);
       return this.mcpStore.executionPool(ownerUserId);
     });
     this.discardServerTickets(ownerUserId, new Set([serverId]));
+    await this.expiryStore.notifyScheduleChanged();
     if (pool) await this.invalidateMcpPool(pool, serverId);
     return Response.json({ success: true });
   }
@@ -3552,4 +3512,43 @@ export class UserDBDO {
     });
   }
 
+  private async handlePutExpiryReminders(request: Request): Promise<Response> {
+    const body = await request.json<Record<string, unknown>>().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return Response.json({ error: '无效的请求数据' }, { status: 400 });
+    }
+    const userId = Number(body.user_id);
+    if (!Number.isSafeInteger(userId) || userId < 1) {
+      return Response.json({ error: 'Invalid user_id' }, { status: 400 });
+    }
+    const result = await this.expiryStore.updateSettings(userId, body);
+    if (!result.ok) {
+      return Response.json(
+        { error: result.error },
+        { status: result.status, headers: { 'Cache-Control': 'no-store' } }
+      );
+    }
+    return Response.json(result.summary, { headers: { 'Cache-Control': 'no-store' } });
+  }
+
+  private async handleTestExpiryReminders(request: Request): Promise<Response> {
+    const body = await request.json<Record<string, unknown>>().catch(() => null);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return Response.json({ error: '无效的请求数据' }, { status: 400 });
+    }
+    const userId = Number(body.user_id);
+    if (!Number.isSafeInteger(userId) || userId < 1) {
+      return Response.json({ error: 'Invalid user_id' }, { status: 400 });
+    }
+    const result = await this.expiryStore.sendTest(userId, body);
+    if (!result.ok) {
+      const headers: Record<string, string> = { 'Cache-Control': 'no-store' };
+      if (result.retryAfterSec) headers['Retry-After'] = String(result.retryAfterSec);
+      return Response.json(
+        { error: result.error, ...(result.retryAfterSec ? { retryAfterSec: result.retryAfterSec } : {}) },
+        { status: result.status, headers }
+      );
+    }
+    return Response.json({ success: true, sentAt: result.sentAt }, { headers: { 'Cache-Control': 'no-store' } });
+  }
 }
