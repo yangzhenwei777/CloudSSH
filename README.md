@@ -93,7 +93,7 @@
 - **严格主机验签与 TOFU**：支持 Ed25519、ECDSA P-256/P-384/P-521、RSA-SHA2 与 OpenSSH 主机证书校验；仍采用公钥 TOFU 模型，不自动信任证书内嵌 CA，证书续签保持指纹稳定，实际公钥变化须人工确认。
 - **浏览器本地解锁与 MFA**：支持在浏览器内解锁 OpenSSH bcrypt/AES-CTR 与 PKCS#8 PBES2 加密私钥（口令不上传、不持久化，解锁密钥仅用于 Worker 签名；匿名导入默认不保存解锁材料），并支持公钥认证后的密码第二因素与多轮 OTP 交互认证；边界说明见 [SSH 兼容说明](docs/ssh-compatibility.md)。
 - **多层边界防护**：保留 IPv4/IPv6 与 DNS 防重绑定 SSRF 防护、Worker 内存限流、同源 Origin 校验、Turnstile 人机验证与用户级空闲超时；账户凭据在各用户独立 SQLite 中以 AES-256-GCM 加密保存。
-- **凭据访问最小化**：SSH 一键连接使用一次性票据，不向浏览器回传保存的密码或私钥；Windows 远程桌面仅在用户显式点击打开桌面时下发经一次性临时公钥封装的加密登录凭据供 FreeRDP 使用，设备列表绝不返回明文密码。
+- **凭据访问最小化**：Worker 中转的 SSH 使用一次性票据，不向浏览器回传已保存的密码或私钥。公网智能路由直连时，私钥仍在云端签名；密码认证由 Worker 完成并在新一轮 SSH 换钥（rekey）后才将新传输密钥交接给隔离的本机 SSH 引擎，浏览器与本机组件均不接触已保存密码明文。Windows 远程桌面仅在用户显式点击打开桌面时下发经一次性临时公钥封装的加密登录凭据供 FreeRDP 使用，设备列表绝不返回明文密码。
 
 <a id="features"></a>
 
@@ -107,6 +107,9 @@
 - **自研 TypeScript SSH-2.0 协议栈**：零外部 SSH 库依赖，基于 Web Crypto API 实现传输、加密与通道多路复用；兼容 `SSH_MSG_NEWKEYS` 同 TCP 分包合并及 Dropbear 等轻量服务端。
 - **多种认证方式与凭据库**：支持密码（含显式空密码）、RFC 4252 §5.2 `none` 无认证、RFC 4256 多轮 `keyboard-interactive`、Ed25519 / ECDSA P-256/P-384/P-521 / RSA-SHA2 私钥、OpenSSH 用户证书，以及 Access 模式下的 Cloudflare 原生短期 SSH CA 证书；内置账户级 **SSH 凭据库**，可集中管理与轮换多机复用的密码/私钥（含指纹校验、引用计数与删除保护）。
 - **多跳 SSH 跳板机**：登录用户可将已保存服务器串联为最多 3 级 `direct-tcpip` 跳板链，无需远端安装 `nc`/`socat`；每一跳独立完成认证并按完整路径隔离 TOFU 指纹。
+- **[本地设备与公网 SSH 智能路由（CloudSSH Local）](docs/local-ssh.md)**：在浏览器所在的 macOS、Windows 或 Linux 电脑安装一次，随用户登录启动，多个 CloudSSH 站点可共用且无需配对；安装与更新直达[官方 Release](https://github.com/newbietan/CloudSSH/releases/tag/cloudssh-local)（六平台 ZIP 与 `SHA256SUMS`，无需登录 GitHub）。
+  - **局域网直连**：登录后从「添加服务器 → 本地设备」直连私有 IP 的 SSH/SFTP，会话不经 Cloudflare，首次验签自动记录主机指纹，指纹变更拦截核对；匿名页不提供局域网入口，勾选「保存设备」后使用独立不可导出 AES-256-GCM 密钥在浏览器加密保存，登录后可通过用户空间「显示本地设备」开关统一管理。
+  - **公网 SSH 自动选路**：在本机独立 `/site-trust` 页面逐站确认信任后，自动对已固定指纹的普通公网 SSH/SFTP 服务器进行**本地直连 vs Worker 中转**双路径延迟择优（70% 中位 + 20% EWMA + 10% P90，优先降低终端交互延迟）；支持切换 VPN / 本机网络路径后自动重评、首轮极显著优势快速试用直连、终端状态栏展示「本地直连 / Worker 中转」及合计 RTT；权限足够或浏览器直通时静默启用，受阻时优先触发原生授权并提供站内指引与一键恢复，未安装或拒绝时静默走 Worker，同时完整保留统一标签、SFTP 与云端 AI Agent 记忆。
 - **Cloudflare 隧道直连内网**：通过 Cloudflare Tunnel（`cloudflared`）WebSocket Carrier 直连无公网 IP、无开放端口的内网主机，可选配 Zero Trust Service Token（Client ID / Client Secret），无缝复用 SSH、SFTP 与 AI Agent。
 - **一次性 SSH 分享**：所有者可为已保存 SSH 服务器签发限领一次的临时链接（不含明文凭据），支持接收方终端/SFTP 使用、设备绑定断线 60 秒内恢复、所有者随时撤销及终端输出/SFTP 审计。
 - **智能区域调度与网络状态**：支持 IPv4/IPv6 双栈、直连保存时通过第三方 IPinfo 推断并持久化 DO 区域（`locationHint`，可手动覆盖，跳板下游不外发主机信息）、浏览器 ↔ Worker 与 Worker ↔ SSH 双段延迟显示，以及自动识别已保存服务器操作系统图标。
@@ -124,7 +127,7 @@
 
 - **Theme V4 与液态玻璃交互**：内置 Standard Dark、Standard Light、Cyberpunk 与 Liquid Glass 四款主题，终端抽屉采用悬浮液态分段切换器与物理弹簧滑块；支持渐进动画降级（`prefers-reduced-motion`）与无障碍焦点环。
 - **多套自定义主题与编辑器**：支持在前端管理最多 20 套自定义主题（已登录用户跨设备云同步，匿名用户保存于浏览器本地），配套 [GitHub Pages 可视化主题编辑器](https://newbietan.github.io/CloudSSH/theme-editor/) 实时预览与导出 JSON。
-- **自托管字体、多语言与响应式**：随包分发 Material Symbols Outlined 与 JetBrains Mono 字体/图标，不再依赖 Google Fonts（详见 [字体本地化说明](docs/local-fonts.md)）；内置简体中文、繁體中文与英文切换；已保存 SSH 与 Windows 卡片统一标签筛选、搜索、排序与分页（桌面/平板每页 6 张、手机 3 张），匿名连接支持 AES-256-GCM 本地加密保存最近 5 条记录。
+- **自托管字体、多语言与响应式**：随包分发 Material Symbols Outlined 与 JetBrains Mono 字体/图标，不再依赖 Google Fonts（详见 [字体本地化说明](docs/local-fonts.md)）；内置简体中文、繁體中文与英文切换；已保存 SSH 与 Windows 卡片统一标签筛选、搜索、排序与分页（桌面/平板每页 6 张、手机 3 张），匿名连接勾选「保存设备」后通过每条记录独立的不可导出 AES-256-GCM 密钥在浏览器 IndexedDB 加密保存（兼容迁移旧版最多 5 条明确加密的记录，不导入普通历史）。
 - **服务器到期与自动续期提醒**：同时覆盖已保存的 Linux（SSH）与 Windows Server（RDP）服务器，支持设置到期日及按月/按季/按年自动续期（按账单锚定日顺延并处理月末日期）；临近 1 天到期/自动续费或已过期时在卡片与顶部汇总栏高亮提醒，支持一键筛选与按到期时间排序；可选配置账户级 **Telegram Bot** 或 **飞书/Lark 官方自定义机器人**，由 `UserDBDO` Alarm 按当地时区 09:00 主动推送汇总通知（凭据经 AES-256-GCM 加密保存，消息仅含服务器名称与到期日）。
 
 ### Windows 远程桌面（内置）
@@ -154,13 +157,19 @@ flowchart TB
         SFTP["SFTP 文件管理器"]
         Agent["AI 智能助手"]
         Trzsz["trzsz 文件传输"]
+        SmartRoute["智能路由选路器<br/>质量评估 + 路径感知"]
+        LocalFrame["回环隔离帧<br/>本地表单 / 极简 /route 帧 + 离线 SSH 引擎"]
         RDP["FreeRDP / WASM（按需加载）"]
     end
 
+    subgraph "本机可选组件（桌面端）"
+        LocalDaemon["CloudSSH Local<br/>127.0.0.1:37629<br/>逐站信任 / 本地路径标记 / TCP 中继"]
+    end
+
     subgraph "Cloudflare Edge Network"
-        Worker["Worker<br/>路由 + API"]
-        SSH_DO["SSHSessionDO<br/>SSH 会话管理"]
-        User_DO["UserDBDO<br/>用户数据 / 片段 / 长期记忆 / 设备 / 到期提醒"]
+        Worker["Worker<br/>路由 + API + 出口标记 + 密码换钥"]
+        SSH_DO["SSHSessionDO<br/>SSH 会话 + 本地 Agent 编排"]
+        User_DO["UserDBDO<br/>用户 / 凭据 / 记忆 / 路由签票与限流 / 到期提醒"]
         Share_DO["SSHShareDO<br/>分享凭证 + 会话审计"]
         MCP_DO["MCPExecutionDO<br/>无头 SSH/SFTP"]
         RdpAuth_DO["RdpAuthorityDO<br/>RDP 设备签名权威"]
@@ -168,20 +177,28 @@ flowchart TB
     end
 
     subgraph "目标服务器"
-        SSH["SSH 服务器（OpenSSH / Dropbear）"]
+        SSH["公网 SSH 服务器<br/>（OpenSSH / Dropbear）"]
+        LanSSH["局域网 SSH 服务器<br/>（私有 IPv4 / IPv6 ULA）"]
         Windows["Windows 远程桌面（NLA）"]
     end
 
     UI <-->|"WebSocket<br/>终端 I/O"| Worker
     SFTP <-->|"WebSocket<br/>SFTP 数据"| Worker
-    Agent <-->|"WebSocket<br/>Agent 消息 / 记忆更新"| Worker
+    Agent <-->|"WebSocket<br/>Agent / /api/agent/local"| Worker
     Trzsz <-->|"trzsz 协议"| UI
+    SmartRoute <-->|"测速 / 签票 / 密码换钥交接"| Worker
+    SmartRoute <-->|"MessageChannel<br/>单次 permit 调度"| LocalFrame
+    UI <-->|"MessageChannel<br/>统一标签桥接"| LocalFrame
+    LocalFrame <-->|"回环 WS / 挑战授权"| LocalDaemon
+    LocalDaemon <-->|"直连 TCP（可选择优）"| SSH
+    LocalDaemon <-->|"局域网直连（不经云端）"| LanSSH
+
     Worker <-->|"WebSocket"| SSH_DO
     Worker <-->|"Internal API"| User_DO
     Worker <-->|"领取 / 撤销 / 查看审计"| Share_DO
     Worker <-->|"设备签发与校验"| RdpAuth_DO
     SSH_DO -->|"生命周期 / SFTP / 终端输出"| Share_DO
-    SSH_DO <-->|"TCP / SSH 隧道"| SSH
+    SSH_DO <-->|"TCP / 跳板链 / Tunnel"| SSH
     Client["外部 MCP 客户端"] <-->|"HTTPS /mcp"| Worker
     Worker <--> MCP_DO
     MCP_DO <-->|"SSH"| SSH
@@ -257,7 +274,7 @@ Fork 仓库可使用内置的 `Sync upstream` 工作流同步官方 `main` 分�
 | `CF_ACCESS` | 运行时识别 | 设为 `true` 强制启用 Access 模式（不能代替边缘策略，缺少原生身份时拒绝网页登录）。 |
 | `TURNSTILE_SITEKEY` | — | Cloudflare Turnstile 公开 Site Key（须与密钥成对配置）。 |
 | `TURNSTILE_SECRET` | — | Cloudflare Turnstile 服务端 **Secret**。 |
-| `DEBUG_MODE` | `false` / `true` | 排障时开启额外诊断日志；生产日常建议关闭。 |
+| `DEBUG_MODE` | `false` / `true` | 排障时开启额外诊断日志（含浏览器控制台 `[CloudSSH route]` 匿名选路日志）；生产日常建议关闭。 |
 
 敏感凭据请在 **Settings → Variables and Secrets** 中存为 **Secret**，防止被部署覆盖；Durable Object 绑定与迁移已包含在 `wrangler.toml`，无须手动添加环境变量。
 
@@ -411,16 +428,19 @@ Fork 仓库可使用内置的 `Sync upstream` 工作流同步官方 `main` 分�
 ```text
 CloudSSH/
 ├── src/                      # 后端共享模块与 Worker 源码
+│   ├── local/                # 独立构建进 CloudSSH Local 的离线 SSH/SFTP/Agent-exec Web Worker
 │   ├── ssh/                  # 纯 TypeScript SSH-2.0 与 SFTP v3 协议栈
 │   ├── worker/               # Worker 入口、5 个 Durable Objects、Agent、MCP 与 RDP 中继/资产
 │   │   ├── agent/            # Responses 客户端、工具调度、安全护栏与记忆提炼
 │   │   └── rdp-client/       # FreeRDP WASM 客户端与适配脚本
 │   └── *-schema.ts           # 前后端共享配置与校验边界
 ├── frontend/                 # 独立前端工作区 (TypeScript + Vite + Tailwind + xterm.js + CodeMirror 6)
-│   └── src/                  # 终端、SFTP、RDP 工作区、主题引擎、片段/MCP 管理与三语 i18n
-├── tools/rdp-peer/           # Windows 常驻 WebRTC 连接器（Go，独立发布构建）
+│   └── src/                  # 终端、SFTP、RDP 工作区、本地设备面板、主题引擎、片段/MCP 管理与三语 i18n
+├── tools/
+│   ├── cloudssh-local/       # 本地设备回环组件（Go，独立构建并自动更新固定 Release）
+│   └── rdp-peer/             # Windows 常驻 WebRTC 连接器（Go，独立构建并自动更新固定 Release）
 ├── docs/                     # 专题文档与 GitHub Pages 主题编辑器静态资源
-├── scripts/                  # 构建、内联、字体裁剪、FreeRDP/连接器打包与发布核验脚本
+├── scripts/                  # 构建、内联、字体裁剪、本地组件/FreeRDP/连接器打包与发布核验脚本
 ├── tests/                    # Vitest 单元/集成、Playwright E2E + axe，以及 tests/interop/ Go 测试工具
 ├── .github/workflows/        # CI/CD（deploy / github-pages / ssh-interop / rdp-connector / sync-upstream）
 └── wrangler.toml             # Cloudflare Worker 与 Durable Objects 部署配置
@@ -455,7 +475,7 @@ CloudSSH/
 #### 分支与 CI 工作流规范
 
 - **禁止创建特性分支**：所有开发与文档修改均直接提交到 `test` 分支（`main` 为受保护的生产分支）。
-- **官方 CI 策略**：`test` 分支 push 默认运行全量门禁并部署测试环境；`main` 仅对树内容与某次全量 `test` push 完全一致的版本放行生产部署，不重跑测试；PR 与手动运行不注入部署 Secrets，部署后自动将未产生新提交的 `test` 对齐到 `main`。Fork 仓库使用 Cloudflare Git 集成即可自动部署，不运行官方仓库专属 CI。
+- **官方 CI 策略**：`test` 分支 push 默认运行全量门禁（含 CloudSSH Local 回环联调与六平台产物构建）并部署测试环境；`main` 核对树内容与某次全量 `test` push 完全一致后不重跑浏览器测试，先验证 Windows 连接器并在组件内容变更时滚动更新固定的 `cloudssh-local` 与 `rdp-connector-v3` 两个 Release，再校验已发布组件构建标识并部署生产，成功后自动将未产生新提交的 `test` 对齐到 `main`。PR 与手动运行不注入部署 Secrets；Fork 仓库使用 Cloudflare Git 集成即可自动部署，不运行官方仓库专属 CI。
 
 </details>
 

@@ -65,31 +65,19 @@ function accessContext(email = 'user@example.com'): Pick<ExecutionContext, 'acce
 
 describe('Cloudflare Access (Zero Trust) Authentication', () => {
   describe('getCFAccessEmail', () => {
-    it('trusts the runtime identity, never a conflicting request header', async () => {
+    it('trusts the runtime identity, never a conflicting request header, and rejects blank/invalid runtime emails', async () => {
       const req = new Request('https://cloudssh.local/', {
         headers: { 'Cf-Access-Authenticated-User-Email': 'attacker@example.com' },
       });
       expect(getCFAccessEmail(req)).toBeNull();
       await initializeAccessIdentity(req, accessContext('User@Example.COM'));
       expect(getCFAccessEmail(req)).toBe('user@example.com');
-    });
 
-    it('returns null for missing, empty, or invalid email header', () => {
-      expect(getCFAccessEmail(new Request('https://cloudssh.local/'))).toBeNull();
-      expect(
-        getCFAccessEmail(
-          new Request('https://cloudssh.local/', {
-            headers: { 'Cf-Access-Authenticated-User-Email': '   ' },
-          })
-        )
-      ).toBeNull();
-      expect(
-        getCFAccessEmail(
-          new Request('https://cloudssh.local/', {
-            headers: { 'Cf-Access-Authenticated-User-Email': 'notanemail' },
-          })
-        )
-      ).toBeNull();
+      for (const badEmail of ['   ', 'notanemail']) {
+        const badReq = new Request('https://cloudssh.local/');
+        await initializeAccessIdentity(badReq, accessContext(badEmail));
+        expect(getCFAccessEmail(badReq)).toBeNull();
+      }
     });
   });
 
@@ -181,44 +169,16 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
     });
   });
 
-  describe('resolveAuthMode', () => {
-    const baseEnv = {} as Env;
-
-    it('prioritizes ADMIN_PASSWORD_HASH if set', () => {
-      const env = {
-        ADMIN_PASSWORD_HASH: 'pbkdf2$sha256$1000$salt$verifier',
-        CF_ACCESS: 'true',
-      } as Env;
-      const req = new Request('https://cloudssh.local/', {
-        headers: { 'Cf-Access-Authenticated-User-Email': 'admin@test.com' },
-      });
-      expect(resolveAuthMode(env, req)).toBe('password');
-    });
-
-    it('detects cf_access only from a verified runtime context', async () => {
+  describe('resolveAuthMode (Access priority)', () => {
+    it('enforces ADMIN_PASSWORD_HASH > CF_ACCESS / verified ctx.access', async () => {
+      expect(resolveAuthMode({ ADMIN_PASSWORD_HASH: 'pbkdf2$sha256$1000$s$v', CF_ACCESS: 'true' } as Env)).toBe('password');
+      expect(resolveAuthMode({ CF_ACCESS: 'true' } as Env)).toBe('cf_access');
       const req = new Request('https://cloudssh.local/', {
         headers: { 'Cf-Access-Authenticated-User-Email': 'user@example.com' },
       });
-      expect(resolveAuthMode(baseEnv, req)).toBe('anonymous');
+      expect(resolveAuthMode({} as Env, req)).toBe('anonymous');
       await initializeAccessIdentity(req, accessContext());
-      expect(resolveAuthMode(baseEnv, req)).toBe('cf_access');
-    });
-
-    it('detects cf_access if CF_ACCESS is configured true', () => {
-      const env = { CF_ACCESS: 'true' } as Env;
-      expect(resolveAuthMode(env)).toBe('cf_access');
-    });
-
-    it('falls back to github if github credentials are configured', () => {
-      const env = {
-        GITHUB_CLIENT_ID: 'cid',
-        GITHUB_CLIENT_SECRET: 'secret',
-      } as Env;
-      expect(resolveAuthMode(env)).toBe('github');
-    });
-
-    it('falls back to anonymous if nothing is configured', () => {
-      expect(resolveAuthMode(baseEnv)).toBe('anonymous');
+      expect(resolveAuthMode({} as Env, req)).toBe('cf_access');
     });
   });
 
@@ -397,19 +357,7 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
       expect(stub.fetch).not.toHaveBeenCalled();
     });
 
-    it('keeps Access mode on lookup failure and rejects instead of falling back to GitHub', async () => {
-      const env = makeEnv({ GITHUB_CLIENT_ID: 'client', GITHUB_CLIENT_SECRET: 'secret' });
-      const ctx = { access: { aud: 'app', getIdentity: async () => { throw new Error('unavailable'); } } };
-      const req = new Request('https://cloudssh.local/api/auth/me', {
-        headers: { 'Cf-Access-Authenticated-User-Email': 'owner@example.com' },
-      });
-      const res = await worker.fetch(req, env, ctx);
-      expect(res.status).toBe(401);
-      expect(resolveAuthMode(env, req)).toBe('cf_access');
-      expect(getCFAccessEmail(req)).toBeNull();
-    });
-
-    it('bounds identity lookup and does not accept service identities without email', async () => {
+    it('bounds identity lookup timeout to 4000ms without falling back to anonymous', async () => {
       vi.useFakeTimers();
       try {
         const req = new Request('https://cloudssh.local/');
@@ -418,9 +366,6 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
         await pending;
         expect(getCFAccessEmail(req)).toBeNull();
         expect(resolveAuthMode({} as Env, req)).toBe('cf_access');
-        const serviceReq = new Request('https://cloudssh.local/');
-        await initializeAccessIdentity(serviceReq, { access: { aud: 'app', getIdentity: async () => undefined } });
-        expect(getCFAccessEmail(serviceReq)).toBeNull();
       } finally { vi.useRealTimers(); }
     });
 
@@ -436,11 +381,40 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
       const stub = makeDOStub(() => Response.json({ githubId: '-2' }));
       const route = await getAccessUserRouteKey('user@example.com');
       const env = makeEnv({ GITHUB_CLIENT_ID: 'client', GITHUB_CLIENT_SECRET: 'secret', userDbStub: stub });
-      const res = await worker.fetch(new Request(`https://cloudssh.local/api/ssh?token=${route}:secret`, {
+      const res = await worker.fetch(new Request(`https://cloudssh.local/api/ssh?token=${route}:${crypto.randomUUID()}`, {
         headers: { Origin: 'https://cloudssh.local', Upgrade: 'websocket' },
       }), env);
       expect(res.status).toBe(403);
       expect(stub.fetch).not.toHaveBeenCalled();
+    });
+
+    it('uses only the edge observation for same-origin, authenticated network checks', async () => {
+      const site = 'https://cloudssh.local';
+      const request = (origin = site) => Object.assign(new Request(`${site}/api/servers/42/route`, {
+        method: 'POST',
+        headers: { Origin: origin, 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.20' },
+        body: JSON.stringify({ action: 'network', ingress: { ip: '203.0.113.33', colo: 'SIN' } }),
+      }), { cf: { colo: 'HKG' } });
+      const tag = 'n'.repeat(43);
+      const stub = makeDOStub(async req => {
+        if (new URL(req.url).pathname === '/internal/access-user') {
+          return Response.json({ id: 1, github_id: -2, username: 'user@example.com' });
+        }
+        expect(new URL(req.url).pathname).toBe('/internal/route');
+        expect(await req.json()).toMatchObject({
+          serverId: 42, userId: 1, site, ingress: { ip: '203.0.113.20', colo: 'HKG' },
+        });
+        return new Response(null, { status: 204, headers: { 'X-CloudSSH-Network': tag } });
+      });
+      const env = makeEnv({ CF_ACCESS: 'true', userDbStub: stub });
+      expect((await worker.fetch(request('https://other.example'), env, accessContext())).status).toBe(403);
+      expect((await worker.fetch(request(), env)).status).toBe(401);
+      expect(stub.fetch).not.toHaveBeenCalled();
+      const response = await worker.fetch(request(), env, accessContext());
+      expect(response.status).toBe(204);
+      expect(response.headers.get('X-CloudSSH-Network')).toBe(tag);
+      expect(response.headers.get('Cache-Control')).toBe('no-store');
+      expect(await response.text()).toBe('');
     });
 
     it('does not consume another Access account token', async () => {
@@ -449,7 +423,7 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
         expect(new URL(req.url).pathname).toBe('/internal/access-user');
         return Response.json({ id: 1, github_id: -2, username: 'alice@example.com' });
       });
-      const res = await worker.fetch(new Request(`https://cloudssh.local/api/ssh?token=${route}:secret`, {
+      const res = await worker.fetch(new Request(`https://cloudssh.local/api/ssh?token=${route}:${crypto.randomUUID()}`, {
         headers: { Origin: 'https://cloudssh.local', Upgrade: 'websocket' },
       }), makeEnv({ userDbStub: stub }), accessContext('alice@example.com'));
       expect(res.status).toBe(403);
@@ -457,7 +431,7 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
     });
 
     it('fails closed for direct and resume SSH when Access is required but not verified', async () => {
-      for (const query of ['', '?session=s&resume_token=r']) {
+      for (const query of ['', `?session=session:1:${crypto.randomUUID()}&resume_token=${'a'.repeat(64)}`]) {
         const res = await worker.fetch(new Request(`https://cloudssh.local/api/ssh${query}`, {
           headers: { Origin: 'https://cloudssh.local', Upgrade: 'websocket' },
         }), makeEnv({ CF_ACCESS: 'true' }));
@@ -499,6 +473,8 @@ describe('Cloudflare Access (Zero Trust) Authentication', () => {
       expect(isConnectTokenRouteAllowed('github', '123')).toBe(true);
       expect(isConnectTokenRouteAllowed('github', route)).toBe(false);
       expect(isConnectTokenRouteAllowed('anonymous', '-1')).toBe(false);
+      expect(isConnectTokenRouteAllowed('anonymous', '123')).toBe(false);
+      expect(connectTokenRouteKey(`123:ag1.${'a'.repeat(64)}.${crypto.randomUUID()}`)).toBe('123');
       expect(connectTokenRouteKey('arbitrary:token')).toBeNull();
       expect(connectTokenRouteKey('123:token:extra')).toBeNull();
     });

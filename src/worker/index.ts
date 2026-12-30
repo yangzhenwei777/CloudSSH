@@ -31,6 +31,8 @@ import {
   verifyTurnstile,
   userDbRouteKey,
   connectTokenRouteKey,
+  readRouteBody,
+  sessionUuid,
   parseCookies,
   hasNativeAccessContext,
 } from './auth';
@@ -38,6 +40,9 @@ import { bindingAllows, bindingDigest, currentAdminBinding, loadAdminBinding } f
 import { ADMIN_BINDING_ROUTE, canBindAdminGitHub, handleAdminBinding, handleAdminBindingCallback, isAdminBindingCallback } from './admin-binding';
 import { createHtmlResponse } from './html-cache';
 import { servePwaAsset } from './pwa';
+import { parseIdleTimeout } from './idle-timeout';
+import { measureWorkerRoute } from './route-measure';
+import { notifyShareConnectionFailure } from './share-do';
 import { handleVersionCheck } from './version-check';
 import { handleCloudflareSshCaSign } from './cf-ssh-ca';
 import { handleRdp, isRdpRoute, type RdpAssets } from './rdp-routes';
@@ -184,6 +189,14 @@ function validateRegion(v: string | null | undefined): string | undefined {
   return (ALLOWED_LOCATION_HINTS as readonly string[]).includes(v) ? v : undefined;
 }
 
+function noStore(response: Response): Response {
+  // /api/servers/:id/route-login 的升级响应必须保留原 WebSocket。
+  if (response.status === 101) return response;
+  const result = new Response(response.body, response);
+  result.headers.set('Cache-Control', 'no-store');
+  return result;
+}
+
 export default {
   async fetch(
     request: Request,
@@ -222,10 +235,7 @@ export default {
       }
       if (url.pathname === '/mcp') return await (await import('./mcp')).handleMcp(request, env);
       if (url.pathname.startsWith('/api/mcp/')) {
-        const response = await (await import('./mcp')).handleMcpManagement(request, env);
-        const headers = new Headers(response.headers);
-        headers.set('Cache-Control', 'no-store');
-        return new Response(response.body, { status: response.status, headers });
+        return noStore(await (await import('./mcp')).handleMcpManagement(request, env));
       }
 
       // ==================== Auth Routes ====================
@@ -241,7 +251,7 @@ export default {
       }
 
       if (url.pathname === ADMIN_BINDING_ROUTE || url.pathname.startsWith(`${ADMIN_BINDING_ROUTE}/`)) {
-        return await handleAdminBinding(request, env);
+        return noStore(await handleAdminBinding(request, env));
       }
 
       if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
@@ -251,42 +261,42 @@ export default {
       // ==================== 单管理员密码登录 ====================
 
       if (url.pathname === '/api/auth/password/login' && request.method === 'POST') {
-        return await handlePasswordLogin(request, env);
+        return noStore(await handlePasswordLogin(request, env));
       }
 
       if (url.pathname === '/api/auth/me') {
-        return await handleGetMe(request, env);
+        return noStore(await handleGetMe(request, env));
       }
 
       // ==================== 一次性 SSH 分享公开兑换 ====================
 
       if (url.pathname === '/api/share/claim' && request.method === 'POST') {
-        return await handleShareClaim(request, url, env);
+        return noStore(await handleShareClaim(request, url, env));
       }
 
       // ==================== 分享管理与审计（需认证） ====================
 
       if (url.pathname.startsWith('/api/shares/')) {
-        return await handleShareOwnerRoute(request, url, env);
+        return noStore(await handleShareOwnerRoute(request, url, env));
       }
 
       // ==================== Servers Routes (需认证) ====================
 
       if (url.pathname === '/api/servers' || url.pathname.startsWith('/api/servers/')) {
         // await 后 DO 抛出的异常才能被本函数的 catch 转成 JSON，而不是边缘的 1101 页面。
-        return await handleServersRoute(request, url, env);
+        return noStore(await handleServersRoute(request, url, env));
       }
 
       // ==================== Theme Routes（登录用户跨环境同步） ====================
 
       if (url.pathname === '/api/user/theme') {
-        return await handleThemeRoute(request, env);
+        return noStore(await handleThemeRoute(request, env));
       }
 
       // ==================== 移动端快捷键配置 Routes (需认证) ====================
 
       if (url.pathname === '/api/user/mobile-shortcuts') {
-        return await handleMobileShortcutsRoute(request, env);
+        return noStore(await handleMobileShortcutsRoute(request, env));
       }
 
       // ==================== 服务器到期提醒配置 Routes (需认证) ====================
@@ -295,44 +305,44 @@ export default {
         url.pathname === '/api/user/expiry-reminders' ||
         url.pathname === '/api/user/expiry-reminders/test'
       ) {
-        return await handleExpiryRemindersRoute(request, url, env);
+        return noStore(await handleExpiryRemindersRoute(request, url, env));
       }
 
       // ==================== known_hosts Routes (需认证) ====================
 
       if (url.pathname === '/api/known-hosts' || url.pathname.startsWith('/api/known-hosts/')) {
-        return await handleKnownHostsRoute(request, url, env);
+        return noStore(await handleKnownHostsRoute(request, url, env));
       }
 
       // ==================== 命令片段 Routes (需认证) ====================
 
       if (url.pathname === '/api/snippets' || url.pathname.startsWith('/api/snippets/')) {
-        return await handleSnippetsRoute(request, url, env);
+        return noStore(await handleSnippetsRoute(request, url, env));
       }
 
       // ==================== 凭据库 Routes (需认证) ====================
 
       if (url.pathname === '/api/credentials' || url.pathname.startsWith('/api/credentials/')) {
-        return await handleCredentialsRoute(request, url, env);
+        return noStore(await handleCredentialsRoute(request, url, env));
       }
 
       // ==================== AI Config Routes (需认证) ====================
 
       if (url.pathname === '/api/ai/config' || url.pathname === '/api/ai/models') {
-        return await handleAIRoute(request, url, env);
+        return noStore(await handleAIRoute(request, url, env));
       }
 
       // ==================== Turnstile Verify ====================
 
       if (url.pathname === '/api/verify' && request.method === 'POST') {
+        const body = await readRouteBody(request);
+        if (body instanceof Response) return body;
         if (!env.TURNSTILE_SECRET) {
           return Response.json({ success: true });
         }
 
         const clientIP = request.headers.get('CF-Connecting-IP') || 'unknown';
-        const body = await request.json<{ token: string }>();
-
-        if (!body.token) {
+        if (typeof body?.token !== 'string' || !body.token) {
           return Response.json({ success: false, error: 'Missing token' }, { status: 400 });
         }
 
@@ -346,12 +356,17 @@ export default {
         return new Response(JSON.stringify({ success: true }), {
           headers: {
             'Content-Type': 'application/json',
+            'Cache-Control': 'no-store',
             'Set-Cookie': `cf_verified=${verifiedToken}; Path=/; HttpOnly; Secure; SameSite=Strict`,
           },
         });
       }
 
       // ==================== SSH WebSocket ====================
+
+      if (url.pathname === '/api/agent/local') {
+        return await handleLocalAgentConnection(request, env);
+      }
 
       if (url.pathname === '/api/ssh/sftp') {
         return await handleSFTPAttachConnection(request, env);
@@ -367,28 +382,43 @@ export default {
           });
         }
 
-        // Check for resume-token (session re-attach)
-        const resumeToken = url.searchParams.get('resume_token');
-        const resumeSession = url.searchParams.get('session');
-        if (resumeToken && resumeSession) {
-          return await handleResumeSSHConnection(request, env, resumeSession, resumeToken);
+        if (request.method !== 'GET' || request.headers.get('Upgrade') !== 'websocket') {
+          return Response.json({ error: 'Expected WebSocket upgrade' }, { status: 426 });
         }
+        if (!hasSameWebSocketOrigin(request, url)) return new Response('Forbidden', { status: 403 });
 
-        // Check for one-time-token (from server management connect)
-        const connectToken = url.searchParams.get('token');
-        if (connectToken) {
-          return await handleTokenSSHConnection(request, env, connectToken);
+        const params = url.searchParams;
+        const resumeToken = params.get('resume_token');
+        const sessionName = params.get('session');
+        const connectToken = params.get('token');
+        const shareRef = params.get('share_ref');
+        const shareTicket = params.get('share_ticket');
+        const resume = resumeToken !== null || sessionName !== null;
+        const share = shareRef !== null || shareTicket !== null;
+        // 不允许空值、重复或混用凭证导致降级到另一条连接路径。
+        if ([resume, share, connectToken !== null].filter(Boolean).length > 1 ||
+            ['resume_token', 'session', 'token', 'share_ref', 'share_ticket'].some(key => params.getAll(key).length > 1)) {
+          return Response.json({ error: 'Ambiguous connection parameters' }, { status: 400 });
         }
-        const shareRef = url.searchParams.get('share_ref');
-        const shareTicket = url.searchParams.get('share_ticket');
-        if (shareRef || shareTicket) {
+        if (resume) {
+          if (!sessionName || !sshSessionNamePattern.test(sessionName) ||
+              !resumeToken || !/^[a-f0-9]{64}$/.test(resumeToken)) {
+            return Response.json({ error: 'Invalid resume parameters' }, { status: 400 });
+          }
+          return await handleResumeSSHConnection(request, env, url, sessionName);
+        }
+        if (connectToken !== null) {
+          return await handleTokenSSHConnection(request, env, url, connectToken);
+        }
+        if (share) {
           if (!shareRef || !shareTicket) {
             return Response.json({ error: 'Missing share connection ticket' }, { status: 403 });
           }
-          return await handleShareSSHConnection(request, env, shareRef, shareTicket);
+          return await handleShareSSHConnection(request, env, url, shareRef, shareTicket);
         }
 
-        // Verify Turnstile if secret is configured
+        // Verify Turnstile if secret is configured (authenticated same-origin users already passed login)
+        let verifiedUser: Awaited<ReturnType<typeof getAuthenticatedUser>> | undefined;
         if (env.TURNSTILE_SECRET) {
           // Check if user has a valid verification cookie
           const cookies = request.headers.get('Cookie') || '';
@@ -401,23 +431,26 @@ export default {
             !verifiedToken ||
             !(await isVerifiedTokenValid(verifiedToken, env.TURNSTILE_SECRET))
           ) {
-            // No valid cookie, check Turnstile token
-            const turnstileToken = url.searchParams.get('turnstile_token');
-            if (!turnstileToken) {
-              return Response.json({ error: 'Missing Turnstile token' }, { status: 403 });
-            }
-            const isValid = await verifyTurnstile(
-              turnstileToken,
-              env.TURNSTILE_SECRET,
-              clientIP || ''
-            );
-            if (!isValid) {
-              return Response.json({ error: 'Turnstile verification failed' }, { status: 403 });
+            verifiedUser = await getAuthenticatedUser(request, env);
+            if (!verifiedUser) {
+              // No valid cookie or user session, check Turnstile token
+              const turnstileToken = url.searchParams.get('turnstile_token');
+              if (!turnstileToken) {
+                return Response.json({ error: 'Missing Turnstile token' }, { status: 403 });
+              }
+              const isValid = await verifyTurnstile(
+                turnstileToken,
+                env.TURNSTILE_SECRET,
+                clientIP || ''
+              );
+              if (!isValid) {
+                return Response.json({ error: 'Turnstile verification failed' }, { status: 403 });
+              }
             }
           }
         }
 
-        return await handleSSHConnection(request, env);
+        return await handleSSHConnection(request, env, url, verifiedUser);
       }
 
       if (url.pathname === '/api/health') {
@@ -438,7 +471,7 @@ export default {
         if (resolveAuthMode(env, request) !== 'cf_access' || !getCFAccessEmail(request)) {
           return Response.json({ error: 'Cloudflare Access authentication required' }, { status: 401 });
         }
-        return await handleCloudflareSshCaSign(request);
+        return noStore(await handleCloudflareSshCaSign(request));
       }
 
       // Return config info (includes GitHub auth availability)
@@ -454,6 +487,7 @@ export default {
           // 保留现有 /api/config 字段名以兼容已加载的前端。
           githubAuthRequired: isAuthRequired(env) || authMode === 'cf_access',
           sshSharingEnabled: true,
+          ...(env.DEBUG_MODE === 'true' ? { routeDebug: true } : {}),
           ...(rdpAssets && url.protocol === 'https:' ? { rdpEnabled: true } : {}),
           ...(rdpAssets?.peer && url.protocol === 'https:' && authMode !== 'anonymous' && env.RDP_AUTHORITY
             ? { rdpConnectorEnabled: true, ...(rdpAssets.connectorPreview ? { rdpConnectorPreview: true } : {}) } : {}),
@@ -465,7 +499,7 @@ export default {
           ...(canBindAdminGitHub(request, env) ? { adminGitHubBindingEnabled: true } : {}),
           passwordHashInvalid:
             authMode === 'password' && parseAdminPasswordHash(env.ADMIN_PASSWORD_HASH) === 'invalid',
-        });
+        }, { headers: { 'Cache-Control': 'no-store' } });
       }
 
       if (rdpAssets && url.protocol === 'https:' && request.method === 'GET' &&
@@ -486,6 +520,7 @@ export default {
 // ==================== Server management routes ====================
 
 async function handleServersRoute(request: Request, url: URL, env: Env): Promise<Response> {
+  const receivedAt = Date.now();
   // 认证检查
   const user = await getAuthenticatedUser(request, env);
   if (!user) {
@@ -493,6 +528,66 @@ async function handleServersRoute(request: Request, url: URL, env: Env): Promise
   }
 
   const stub = getUserDBStub(env, await userDbRouteKey(user));
+
+  const login = /^\/api\/servers\/([1-9]\d*)\/route-login$/.exec(url.pathname);
+  if (login && request.method === 'GET') {
+    const token = /^cloudssh-login-v2,\s*route\.([\w-]{43})$/.exec(
+      request.headers.get('Sec-WebSocket-Protocol') ?? ''
+    )?.[1];
+    if (!token || url.search || url.protocol !== 'https:' || !hasSameWebSocketOrigin(request, url) ||
+        request.headers.get('Upgrade') !== 'websocket') return new Response(null, { status: 403 });
+    if (getRateLimitRetryAfter(request.headers.get('CF-Connecting-IP')) !== null) {
+      return new Response(null, { status: 429 });
+    }
+    // No browser-supplied identity headers, cookies, URLs or bearer subprotocol in the upgrade.
+    return stub.fetch(new Request('https://internal/internal/route-login', { headers: {
+      Upgrade: 'websocket', 'Sec-WebSocket-Protocol': 'cloudssh-login-v2',
+      'x-route-user': String(user.id), 'x-route-site': url.origin, 'x-route-server': login[1],
+      'x-route-owner': await routeOwner(request, user, env), 'x-route-login': token,
+    } }));
+  }
+  const route = /^\/api\/servers\/([1-9]\d*)\/route$/.exec(url.pathname);
+  if (route && request.method === 'POST') {
+    if (url.protocol !== 'https:' || request.headers.get('Origin') !== url.origin ||
+        request.headers.get('Content-Type') !== 'application/json') return new Response(null, { status: 403 });
+    const input = await readRouteBody(request, 128 * 1024);
+    if (!input || input instanceof Response || typeof input.action !== 'string' ||
+        !['dial', 'authenticate', 'measure', 'measurePair', 'network', 'release'].includes(input.action)) {
+      return new Response(null, { status: 400 });
+    }
+    const client = request.headers.get('CF-Connecting-IP');
+    const ipRetry = client ? getRateLimitRetryAfter(`route:${input.action}:${client}`) : null;
+    if (ipRetry !== null) {
+      return new Response(null, { status: 429, headers: { 'Cache-Control': 'no-store', 'Retry-After': String(ipRetry) } });
+    }
+    const owner = await routeOwner(request, user, env);
+    // The browser cannot supply the edge observation. Do not forward arbitrary
+    // headers, any client-supplied path identifier or IPs to the local bridge.
+    const observe = ['network', 'measure', 'measurePair', 'dial'].includes(input.action);
+    const ingress = observe && client && /^[a-fA-F0-9:.]{2,45}$/.test(client)
+      ? { ip: client, colo: request.cf?.colo } : undefined;
+    const result = await stub.fetch(new Request('https://internal/internal/route', {
+      method: 'POST', body: JSON.stringify({ site: url.origin, owner, userId: user.id, serverId: Number(route[1]), input, ingress }),
+    }));
+    const headers = new Headers({ 'Cache-Control': 'no-store' });
+    if (!result.ok) {
+      const retryAfter = result.status === 429 ? result.headers.get('Retry-After') : null;
+      if (retryAfter && /^[1-9]\d{0,2}$/.test(retryAfter)) headers.set('Retry-After', retryAfter);
+      return new Response(null, { status: result.status, headers });
+    }
+    const tag = result.headers.get('X-CloudSSH-Network');
+    if (observe && tag && /^[\w-]{43}$/.test(tag)) headers.set('X-CloudSSH-Network', tag);
+    if (input.action === 'network') return new Response(null, { status: 204, headers });
+    if (input.action === 'measurePair') {
+      const target = await result.json<{host:string;port:number;locationHint?:string}>();
+      const measured = await measureWorkerRoute(env, target);
+      const timing = measured === 'timeout' ? { sample: null, timedOut: true } : { sample: measured };
+      return Response.json({ ...timing, processingMs: Date.now() - receivedAt }, { headers });
+    }
+    const value = await result.json<Record<string, unknown>>();
+    if (input.action === 'dial') value.idleMs = parseIdleTimeout(env.IDLE_TIMEOUT);
+    return Response.json(value, { headers });
+  }
 
   // GET /api/servers
   if (url.pathname === '/api/servers' && request.method === 'GET') {
@@ -1432,22 +1527,14 @@ function hasSameWebSocketOrigin(request: Request, url: URL): boolean {
   return request.headers.get('Origin') === url.origin;
 }
 
-async function handleSSHConnection(request: Request, env: Env): Promise<Response> {
-  const upgradeHeader = request.headers.get('Upgrade');
-  if (upgradeHeader !== 'websocket') {
-    return Response.json({ error: 'Expected WebSocket upgrade' }, { status: 426 });
-  }
-
-  const url = parseRequestUrl(request.url);
-  if (!url) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
-
-  // Prevent Cross-Site WebSocket Hijacking / Quota Leeching
-  if (!hasSameWebSocketOrigin(request, url)) {
-    return new Response('Forbidden', { status: 403 });
-  }
-
+async function handleSSHConnection(
+  request: Request,
+  env: Env,
+  url: URL,
+  authenticatedUser?: Awaited<ReturnType<typeof getAuthenticatedUser>>
+): Promise<Response> {
   if ((isAuthRequired(env) || resolveAuthMode(env, request) === 'cf_access') &&
-      !(await getAuthenticatedUser(request, env))) {
+      !(authenticatedUser ?? await getAuthenticatedUser(request, env))) {
     return Response.json({ error: 'Authentication required' }, { status: 401 });
   }
 
@@ -1460,16 +1547,14 @@ async function handleSSHConnection(request: Request, env: Env): Promise<Response
     ? env.SSH_SESSION.get(doId, { locationHint: region } as any)
     : env.SSH_SESSION.get(doId);
 
-  const doUrl = parseRequestUrl(request.url);
-  if (!doUrl) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
-  doUrl.searchParams.set('session', sessionName);
+  url.searchParams.set('session', sessionName);
 
   const headers = new Headers(request.headers);
   headers.set('x-cloudflare-colo', (request as any).cf?.colo || 'UNKNOWN');
   headers.delete('x-ssh-config'); // 防御：禁止匿名连接通过 HTTP 头注入配置
   headers.delete('x-share-device-key');
 
-  return stub.fetch(new Request(doUrl.toString(), { headers }));
+  return stub.fetch(new Request(url.toString(), { headers }));
 }
 
 /**
@@ -1479,33 +1564,21 @@ async function handleSSHConnection(request: Request, env: Env): Promise<Response
 async function handleResumeSSHConnection(
   request: Request,
   env: Env,
-  sessionName: string,
-  resumeToken: string
+  url: URL,
+  sessionName: string
 ): Promise<Response> {
-  const url = parseRequestUrl(request.url);
-  if (!url) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
-
-  if (!hasSameWebSocketOrigin(request, url)) {
-    return new Response('Forbidden', { status: 403 });
-  }
-
   const accessMode = resolveAuthMode(env, request) === 'cf_access';
   const loginRequired = isAuthRequired(env) || accessMode;
   const authenticated = loginRequired ? await getAuthenticatedUser(request, env) : undefined;
   // Access lookup failures remain fail-closed. A public share recipient, however,
   // may resume only a device-bound share; the DO checks its actual stored policy.
-  if (accessMode && !authenticated) {
+  if (loginRequired && !authenticated && (accessMode || !sessionName.startsWith('share-session:'))) {
     return Response.json({ error: 'Authentication required' }, { status: 401 });
   }
   const shareResumeOnly = loginRequired && !authenticated;
 
   const doId = env.SSH_SESSION.idFromName(sessionName);
   const stub = env.SSH_SESSION.get(doId);
-
-  const doUrl = parseRequestUrl(request.url);
-  if (!doUrl) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
-  doUrl.searchParams.set('session', sessionName);
-  doUrl.searchParams.set('resume_token', resumeToken);
 
   const headers = new Headers(request.headers);
   headers.set('x-cloudflare-colo', (request as any).cf?.colo || 'UNKNOWN');
@@ -1515,7 +1588,7 @@ async function handleResumeSSHConnection(
   await setAdminAttachmentScope(request, env, headers, authenticated);
   if (shareResumeOnly) headers.set('x-ssh-share-resume-only', 'true');
 
-  return stub.fetch(new Request(doUrl.toString(), { headers }));
+  return stub.fetch(new Request(url.toString(), { headers }));
 }
 
 async function handleShareClaim(request: Request, url: URL, env: Env): Promise<Response> {
@@ -1530,12 +1603,9 @@ async function handleShareClaim(request: Request, url: URL, env: Env): Promise<R
   if (scope.authMode === 'cf_access' && !getCFAccessEmail(request)) {
     return Response.json({ error: 'Authentication required' }, { status: 401 });
   }
-  let body: { token?: string; devicePubKey?: string };
-  try {
-    body = await request.json<{ token?: string; devicePubKey?: string }>();
-  } catch {
-    return Response.json({ error: 'Invalid request body' }, { status: 400 });
-  }
+  const body = await readRouteBody(request);
+  if (body instanceof Response) return body;
+  if (!body) return Response.json({ error: 'Invalid request body' }, { status: 400 });
   if (typeof body.token !== 'string' || !/^[A-Za-z0-9_-]{40,128}$/.test(body.token)) {
     return Response.json({ error: 'Invalid share link' }, { status: 400 });
   }
@@ -1619,15 +1689,10 @@ function shareAuthScope(request: Request, env: Env) {
 async function handleShareSSHConnection(
   request: Request,
   env: Env,
+  url: URL,
   shareRef: string,
   ticket: string
 ): Promise<Response> {
-  if (request.headers.get('Upgrade') !== 'websocket') {
-    return Response.json({ error: 'Expected WebSocket upgrade' }, { status: 426 });
-  }
-  const url = parseRequestUrl(request.url);
-  if (!url) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
-  if (!hasSameWebSocketOrigin(request, url)) return new Response('Forbidden', { status: 403 });
   if (!/^[A-Za-z0-9_-]{40,128}$/.test(shareRef) || !/^[A-Za-z0-9_-]{40,128}$/.test(ticket)) {
     return Response.json({ error: 'Invalid share connection ticket' }, { status: 400 });
   }
@@ -1638,48 +1703,58 @@ async function handleShareSSHConnection(
 
   const sessionName = `share-session:${crypto.randomUUID()}`;
   const shareStub = env.SSH_SHARE.get(env.SSH_SHARE.idFromName(shareRef));
-  const configResponse = await shareStub.fetch(
-    new Request('http://internal/internal/connect/consume', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ticket, sessionName, ...scope }),
-    })
-  );
-  if (!configResponse.ok) return configResponse;
-  const { config, devicePubKey } = await configResponse.json<{
-    config: SSHConnectionConfig;
-    serverName: string;
-    devicePubKey?: string | null;
-  }>();
-  if (!config.sessionPolicy || config.sessionPolicy.shareRef !== shareRef) {
-    return Response.json({ error: 'Invalid share session policy' }, { status: 500 });
-  }
-  // 本地管理员（密码模式）拥有的分享不受 GitHub 白名单约束。
-  if (!isSshIdentityAllowed(env, config.githubId) ||
-      (resolveAuthMode(env, request) !== 'cf_access' && !bindingAllows(request, config.githubId))) {
-    return Response.json({ error: 'Share owner is no longer allowed' }, { status: 403 });
-  }
+  // 消费响应丢失也可能已经写入 active；由 ShareDO 核对本次随机会话名。
+  let needsClose = true;
+  try {
+    const configResponse = await shareStub.fetch(
+      new Request('http://internal/internal/connect/consume', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ticket, sessionName, ...scope }),
+      })
+    );
+    if (!configResponse.ok) {
+      // 明确拒绝消费时，票据状态由 ShareDO 自行处理。
+      needsClose = false;
+      return configResponse;
+    }
+    const { config, devicePubKey } = await configResponse.json<{
+      config: SSHConnectionConfig;
+      serverName: string;
+      devicePubKey?: string | null;
+    }>();
+    if (!config.sessionPolicy || config.sessionPolicy.shareRef !== shareRef) {
+      return Response.json({ error: 'Invalid share session policy' }, { status: 500 });
+    }
+    // 本地管理员（密码模式）拥有的分享不受 GitHub 白名单约束。
+    if (!isSshIdentityAllowed(env, config.githubId) ||
+        (resolveAuthMode(env, request) !== 'cf_access' && !bindingAllows(request, config.githubId))) {
+      return Response.json({ error: 'Share owner is no longer allowed' }, { status: 403 });
+    }
 
-  const doId = env.SSH_SESSION.idFromName(sessionName);
-  const hint = validateRegion(config.locationHint);
-  const sessionStub = hint
-    ? env.SSH_SESSION.get(doId, { locationHint: hint } as any)
-    : env.SSH_SESSION.get(doId);
-  const doUrl = parseRequestUrl(request.url);
-  if (!doUrl) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
-  doUrl.searchParams.delete('share_ref');
-  doUrl.searchParams.delete('share_ticket');
-  doUrl.searchParams.set('session', sessionName);
-  const headers = new Headers(request.headers);
-  headers.set('x-cloudflare-colo', (request as any).cf?.colo || 'UNKNOWN');
-  headers.set('x-ssh-config', encodeURIComponent(JSON.stringify(config)));
-  // Clear the external header even when claim did not bind a device.
-  // Only claim → ShareDO → consume may supply the authoritative resume key.
-  headers.delete('x-share-device-key');
-  if (typeof devicePubKey === 'string' && devicePubKey) {
-    headers.set('x-share-device-key', devicePubKey);
+    const doId = env.SSH_SESSION.idFromName(sessionName);
+    const hint = validateRegion(config.locationHint);
+    const sessionStub = hint
+      ? env.SSH_SESSION.get(doId, { locationHint: hint } as any)
+      : env.SSH_SESSION.get(doId);
+    url.searchParams.delete('share_ref');
+    url.searchParams.delete('share_ticket');
+    url.searchParams.set('session', sessionName);
+    const headers = new Headers(request.headers);
+    headers.set('x-cloudflare-colo', (request as any).cf?.colo || 'UNKNOWN');
+    headers.set('x-ssh-config', encodeURIComponent(JSON.stringify(config)));
+    // Clear the external header even when claim did not bind a device.
+    // Only claim → ShareDO → consume may supply the authoritative resume key.
+    headers.delete('x-share-device-key');
+    if (typeof devicePubKey === 'string' && devicePubKey) {
+      headers.set('x-share-device-key', devicePubKey);
+    }
+    const response = await sessionStub.fetch(new Request(url.toString(), { headers }));
+    needsClose = response.status !== 101 || !response.webSocket;
+    return response;
+  } finally {
+    if (needsClose) await notifyShareConnectionFailure(env, shareRef, sessionName, 'forward');
   }
-  return sessionStub.fetch(new Request(doUrl.toString(), { headers }));
 }
 
 /**
@@ -1689,44 +1764,29 @@ async function handleShareSSHConnection(
 async function handleTokenSSHConnection(
   request: Request,
   env: Env,
+  url: URL,
   token: string
 ): Promise<Response> {
-  const upgradeHeader = request.headers.get('Upgrade');
-  if (upgradeHeader !== 'websocket') {
-    return Response.json({ error: 'Expected WebSocket upgrade' }, { status: 426 });
-  }
-
-  const url = parseRequestUrl(request.url);
-  if (!url) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
-
-  // Prevent Cross-Site WebSocket Hijacking
-  if (!hasSameWebSocketOrigin(request, url)) {
-    return new Response('Forbidden', { status: 403 });
-  }
-
   const authMode = resolveAuthMode(env, request);
   const bound = !!currentAdminBinding(request) && authMode !== 'cf_access';
-  const loginRequired = isAuthRequired(env) || authMode === 'cf_access' || bound;
-  const authenticatedUser = loginRequired ? await getAuthenticatedUser(request, env) : null;
-  if (loginRequired && !authenticatedUser) {
-    return Response.json({ error: 'Authentication required' }, { status: 401 });
-  }
-
-  // 从 UserDBDO 消费 token，获取连接配置
   const routeKey = connectTokenRouteKey(token);
   if (!routeKey) {
     return Response.json({ error: 'Invalid token format' }, { status: 400 });
+  }
+  if (!isConnectTokenRouteAllowed(authMode, routeKey)) {
+    return Response.json({ error: 'Connection token was issued under a different auth mode' }, { status: 403 });
+  }
+  const authenticatedUser = await getAuthenticatedUser(request, env);
+  if (!authenticatedUser) {
+    return Response.json({ error: 'Authentication required' }, { status: 401 });
   }
   const boundTicket = token.slice(routeKey.length + 1).startsWith('ag1.');
   if (boundTicket !== bound || (bound && (!bindingAllows(request, routeKey) ||
       !token.startsWith(`${routeKey}:ag1.${await bindingDigest(parseCookies(request).session)}.`)))) {
     return Response.json({ error: 'Connection ticket no longer belongs to this login' }, { status: 403 });
   }
-  if (!isConnectTokenRouteAllowed(authMode, routeKey)) {
-    return Response.json({ error: 'Connection token was issued under a different auth mode' }, { status: 403 });
-  }
   // Check ownership before consuming: another account must not invalidate this one-time token.
-  if (authenticatedUser && routeKey !== await userDbRouteKey(authenticatedUser)) {
+  if (routeKey !== await userDbRouteKey(authenticatedUser)) {
     return Response.json({ error: 'Connection token does not belong to this account' }, { status: 403 });
   }
   const stub = getUserDBStub(env, routeKey);
@@ -1747,7 +1807,9 @@ async function handleTokenSSHConnection(
   if (!isSshIdentityAllowed(env, config.githubId) || (bound && !bindingAllows(request, config.githubId))) {
     return Response.json({ error: 'GitHub account is not allowed' }, { status: 403 });
   }
-  if (authenticatedUser && String(authenticatedUser.github_id) !== String(config.githubId)) {
+  if (String(authenticatedUser.github_id) !== String(config.githubId) ||
+      (config.userDbRouteKey !== undefined && config.userDbRouteKey !== routeKey) ||
+      (config.userId !== undefined && String(authenticatedUser.id) !== String(config.userId))) {
     return Response.json(
       { error: 'Connection token does not belong to this GitHub account' },
       { status: 403 }
@@ -1764,10 +1826,8 @@ async function handleTokenSSHConnection(
     ? env.SSH_SESSION.get(doId, { locationHint: hint } as any)
     : env.SSH_SESSION.get(doId);
 
-  const doUrl = parseRequestUrl(request.url);
-  if (!doUrl) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
-  doUrl.searchParams.delete('token');
-  doUrl.searchParams.set('session', sessionName);
+  url.searchParams.delete('token');
+  url.searchParams.set('session', sessionName);
 
   const headers = new Headers(request.headers);
   headers.set('x-cloudflare-colo', (request as any).cf?.colo || 'UNKNOWN');
@@ -1775,16 +1835,71 @@ async function handleTokenSSHConnection(
   headers.set('x-ssh-config', encodeURIComponent(JSON.stringify(config)));
   headers.delete('x-share-device-key');
 
-  const doRequest = new Request(doUrl.toString(), {
+  const doRequest = new Request(url.toString(), {
     headers: headers,
   });
 
   return doStub.fetch(doRequest);
 }
 
-const sessionUuid = '[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}';
 const sessionUuidPattern = new RegExp(`^${sessionUuid}$`);
 const sshSessionNamePattern = new RegExp(`^(?:session:\\d{1,16}:|share-session:)${sessionUuid}$`);
+
+async function routeOwner(request: Request, user: UserInfo, env: Env) {
+  const mode = resolveAuthMode(env, request);
+  const session = mode === 'cf_access' ? '' : parseCookies(request).session;
+  return bindingDigest(JSON.stringify([mode, await userDbRouteKey(user), session]));
+}
+
+async function handleLocalAgentConnection(request: Request, env: Env): Promise<Response> {
+  const upgradeHeader = request.headers.get('Upgrade');
+  if (upgradeHeader !== 'websocket') {
+    return Response.json({ error: 'Expected WebSocket upgrade' }, { status: 426 });
+  }
+  const url = parseRequestUrl(request.url);
+  if (!url) return Response.json({ error: 'Invalid request URL' }, { status: 400 });
+  if (!hasSameWebSocketOrigin(request, url)) {
+    return new Response('Forbidden', { status: 403 });
+  }
+  const clientIP = request.headers.get('CF-Connecting-IP');
+  const retryAfter = getRateLimitRetryAfter(clientIP);
+  if (retryAfter !== null) {
+    return new Response('Too Many Requests', {
+      status: 429,
+      headers: { 'Retry-After': String(retryAfter) },
+    });
+  }
+  const user = await getAuthenticatedUser(request, env);
+  if (!user) {
+    return Response.json({ error: 'Authentication required' }, { status: 401 });
+  }
+  const routeKey = await userDbRouteKey(user);
+  const doId = env.SSH_SESSION.idFromName(`local-agent:${Date.now()}:${crypto.randomUUID()}`);
+  const doStub = env.SSH_SESSION.get(doId);
+  const headers = new Headers(request.headers);
+  headers.delete('x-ssh-config');
+  headers.delete('x-share-device-key');
+  headers.delete('x-agent-server-id');
+  headers.delete('x-agent-session-id');
+  const protocols = headers.get('Sec-WebSocket-Protocol');
+  if (url.search) return new Response(null, { status: 400 });
+  if (protocols !== null) {
+    const agentToken = /^cloudssh-agent-v1,\s*route\.([\w-]{43})$/.exec(protocols)?.[1];
+    if (url.protocol !== 'https:' || !agentToken) return new Response(null, { status: 403 });
+    const result = await getUserDBStub(env, routeKey).fetch(new Request('https://internal/internal/route', {
+      method: 'POST', body: JSON.stringify({ site: url.origin, owner: await routeOwner(request, user, env),
+        userId: user.id, input: { action: 'agent', agentToken } }),
+    }));
+    if (!result.ok) return new Response(null, { status: 403 });
+    const {serverId, sessionId} = await result.json<{serverId:number;sessionId:string}>();
+    headers.set('x-agent-server-id', String(serverId));
+    headers.set('x-agent-session-id', sessionId);
+    headers.set('Sec-WebSocket-Protocol', 'cloudssh-agent-v1');
+  }
+  headers.set('x-agent-user-id', String(user.id));
+  headers.set('x-agent-route-key', routeKey);
+  return doStub.fetch(new Request(url.toString(), { headers }));
+}
 
 async function handleSFTPAttachConnection(request: Request, env: Env): Promise<Response> {
   const upgradeHeader = request.headers.get('Upgrade');

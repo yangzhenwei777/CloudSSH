@@ -4,9 +4,15 @@ import { ExpiryReminderPanel } from './expiry-reminders';
 import { openAdminHashGeneratorDialog } from './admin-hash-generator';
 import { closeAdminGitHubBinding, consumeAdminGitHubReturn, openAdminGitHubBinding } from './admin-github-binding';
 import { ConnectionForm } from './auth-form';
+import { loadKnownHost } from './known-hosts';
 import { type AppConfig, type InitialUser, isInitialUser, loadInitialAppState } from './app-bootstrap';
 import { clearLegacyAgentSessionDrafts, clearUserAgentSessionDrafts } from './agent/session-draft';
 import { initI18n, onLocaleChange, t } from './i18n';
+import { initLocalFrame, LOCAL_APP, type SessionSocket } from './local-session';
+import { savedLogin, showLocalInventory } from './local-device-form';
+import { registerLocalSessionHandler } from './local-setup';
+import { initRouteFrame } from './route-frame';
+import { showSiteTrust } from './site-trust';
 import { MobileTerminalController } from './mobile-terminal';
 import { MobileShortcutsManager } from './mobile-shortcuts-manager';
 import { ServerList } from './server-list';
@@ -121,23 +127,19 @@ function getTabManager(): TabManager {
       syncConnectionBackButtons();
     });
     // 右键标签页克隆会话
-    tabManager.setDuplicateTabHandler(async (tab) => {
+    tabManager.setDuplicateTabHandler(async (tab, click) => {
       const serverId = tab.hostInfo?.serverId;
       if (!serverId) {
         notify(t('terminal.duplicateAnonymousUnsupported'), { variant: 'warning' });
         return;
       }
       try {
-        const ws = await requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam);
+        const route = await serverList?.duplicateRoute(serverId, click);
+        const ws = route?.socket ?? await requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam);
+        const hostInfo = { ...tab.hostInfo!, routeObserver: route?.routeObserver };
         // A new transfer or account/tab teardown may have happened during token acquisition.
         if (!tab.containerEl.isConnected) { ws.close(1000); return; }
-        getTabManager().runAfterTransferConfirmation(() => {
-          const { terminal } = showTerminalWithNewTab(tab.label, tab.hostInfo);
-          terminal.mount();
-          const reconnectFactory: ReconnectWebSocketFactory = (retry) =>
-            requestSavedServerWebSocket(serverId, tab.hostInfo?.cfSshCaTeam, retry);
-          terminal.connectWithWebSocket(ws, tab.hostInfo, { reconnectFactory });
-        }, undefined, () => ws.close(1000));
+        showTerminalFromServer(ws, tab.label, hostInfo);
       } catch (e) {
         notify(e instanceof Error ? e.message : String(e), { variant: 'danger' });
       }
@@ -219,6 +221,7 @@ function validateWsUrl(wsUrl: string): boolean {
   try {
     const url = new URL(wsUrl);
     if (url.protocol !== 'wss:' && url.protocol !== 'ws:') return false;
+    if (url.pathname !== '/api/ssh') return false;
     return (
       url.origin === window.location.origin ||
       url.origin === window.location.origin.replace(/^http/, 'ws')
@@ -241,7 +244,7 @@ function initTerminalTab(): void {
     errorDiv.style.padding = '2em';
     errorDiv.style.fontFamily = 'monospace';
     errorDiv.textContent = t('terminal.invalidUrl');
-    document.body.replaceChildren(errorDiv);
+    document.getElementById('app')!.replaceChildren(errorDiv);
     return;
   }
 
@@ -296,6 +299,7 @@ function deactivateTerminalView(reason: 'leave' | 'server-picker' = 'leave'): vo
 }
 
 function showAuthSection(): boolean {
+  registerLocalSessionHandler(null);
   closeAdminGitHubBinding();
   expiryReminderPanel.close();
   const bindingButton = document.getElementById('admin-github-binding-btn') as HTMLButtonElement | null;
@@ -346,6 +350,17 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
   mcpManager.setIdentity(serverOwnerKey(user), config.authMode);
   const previousGithubId = currentGithubId;
   isLoggedIn = true;
+  registerLocalSessionHandler(session => {
+    const hostInfo: SSHHostInfo = {
+      host: session.host,
+      port: session.port,
+      username: session.username,
+      isLocal: true,
+    };
+    const { terminal } = showTerminalWithNewTab(session.label, hostInfo);
+    terminal.mount();
+    terminal.connectWithWebSocket(session.socket, hostInfo);
+  });
   currentGithubId = user.github_id;
   tabManager?.setUser(currentGithubId);
   if (previousGithubId !== null && previousGithubId !== currentGithubId) {
@@ -394,10 +409,24 @@ function showUserSpace(user: InitialUser, config: AppConfig): void {
       showAuthSection();
     },
     // onConnect 回调 — 在当前页面创建新标签
-    (wsUrl: string, serverName: string, hostInfo?: SSHHostInfo) => {
-      showTerminalFromServer(wsUrl, serverName, hostInfo);
-    },
-    config, id => { void rdpWorkspace?.open(id); }
+    showTerminalFromServer,
+    config, async (row, signal) => {
+      const login = await savedLogin(row);
+      if (!login || signal.aborted || !isLoggedIn) return;
+      const { host, port, username, authMethod } = row;
+      let known;
+      try { known = await loadKnownHost(host, port, true); }
+      catch { notify(t('local.storageError'), { variant: 'danger' }); return; }
+      if (signal.aborted || !isLoggedIn) return;
+      const { terminal, tab } = showTerminalWithNewTab(row.name || `${username}@${host}`, { host, port, username });
+      try {
+        await terminal.connect({
+          host, port, username, authMethod, password: login.password, privateKey: login.privateKey,
+          expectedFingerprint: known?.fingerprint, expectedHostKeyType: known?.keyType,
+          locationHint: row.region,
+        });
+      } catch { getTabManager().closeTab(tab.id); }
+    }, id => { void rdpWorkspace?.open(id); }
   );
 }
 
@@ -415,7 +444,7 @@ function showConnectionPageConfirmed(): void {
     requestAnimationFrame(() => {
       userThemeSegmentedControl?.refresh();
     });
-    void serverList?.refresh();
+    void serverList?.refresh(tabManager?.hasAnyTab() ? 'ssh-picker' : 'all');
   } else {
     showAuthSection();
   }
@@ -472,8 +501,8 @@ function showTerminalWithNewTab(
   return { tab, terminal: tab.terminal };
 }
 
-function showTerminalFromServer(wsUrl: string, serverName: string, hostInfo?: SSHHostInfo): void {
-  if (!validateWsUrl(wsUrl)) {
+function showTerminalFromServer(connection: string | SessionSocket, serverName: string, hostInfo?: SSHHostInfo): void {
+  if (typeof connection === 'string' && !validateWsUrl(connection)) {
     notify(t('server.invalidWs'), {
       title: t('server.connectFailed'),
       variant: 'danger',
@@ -481,18 +510,24 @@ function showTerminalFromServer(wsUrl: string, serverName: string, hostInfo?: SS
     return;
   }
 
-  const { terminal } = showTerminalWithNewTab(serverName, hostInfo);
-
-  terminal.mount();
-
-  // 通过 wsUrl（含 one-time-token）建立连接
-  const ws = new WebSocket(wsUrl);
-  ws.binaryType = 'arraybuffer';
-  const serverId = hostInfo?.serverId;
-  const reconnectFactory: ReconnectWebSocketFactory | undefined = serverId
-    ? (retry) => requestSavedServerWebSocket(serverId, hostInfo?.cfSshCaTeam, retry)
-    : undefined;
-  terminal.connectWithWebSocket(ws, hostInfo, { reconnectFactory });
+  // The picker may no longer be visible by the time a route/ticket is ready.
+  // Never hide an active transfer without checking again at tab activation.
+  getTabManager().runAfterTransferConfirmation(() => {
+    const ws = typeof connection === 'string' ? new WebSocket(connection) : connection;
+    const { terminal } = showTerminalWithNewTab(serverName, hostInfo);
+    terminal.mount();
+    const serverId = hostInfo?.serverId;
+    // After a dropped direct shell its path is cooling down. A fresh Worker
+    // ticket is required; never attempt to resume a local transport in a DO.
+    const reconnectFactory: ReconnectWebSocketFactory | undefined = serverId && hostInfo
+      ? async retry => {
+          const socket = await requestSavedServerWebSocket(serverId, hostInfo.cfSshCaTeam, retry);
+          hostInfo.routeObserver = serverList?.workerObserver(serverId);
+          return socket;
+        }
+      : undefined;
+    terminal.connectWithWebSocket(ws, hostInfo, { reconnectFactory });
+  }, undefined, () => { if (typeof connection !== 'string') connection.close(1000); });
 }
 
 function showSharedTerminal(claim: ClaimedShare): void {
@@ -1010,6 +1045,23 @@ function finishAppLoading(): void {
 }
 
 async function init(): Promise<void> {
+  if (LOCAL_APP && location.pathname === '/site-trust') {
+    initI18n();
+    restoreTheme();
+    showSiteTrust();
+    finishAppLoading();
+    return;
+  }
+  if (LOCAL_APP && location.pathname === '/route') {
+    initRouteFrame();
+    return;
+  }
+  if (LOCAL_APP && location.pathname === '/saved') {
+    initI18n();
+    restoreTheme();
+    await showLocalInventory();
+    return;
+  }
   if (!window.crossOriginIsolated && location.search === '?signin') history.replaceState(null, '', '/' + location.hash);
   if (rdpEntryId()) {
     // The Worker already authenticated this page and checked profile ownership. The iframe,
@@ -1061,6 +1113,10 @@ async function init(): Promise<void> {
   initMobileDrawerButtons();
 
   document.addEventListener('cloudssh:active-terminal-change', () => {
+    const host = tabManager?.getActiveTab()?.hostInfo;
+    // Browser-only cards have no cloud server ID. An unbound terminal still
+    // uses the ordinary account menu until it has a concrete connection target.
+    mcpManager.setTerminalAvailable(!host || (!!host.serverId && !host.isLocal));
     snippetManager.close();
     syncDrawerSegmentedControl();
   });
@@ -1088,6 +1144,30 @@ async function init(): Promise<void> {
   const copyrightYearSpan = document.getElementById('copyright-year');
   if (copyrightYearSpan) {
     copyrightYearSpan.textContent = new Date().getFullYear().toString();
+  }
+
+  if (LOCAL_APP) {
+    // No cloud auth, route parsing, service worker, deep links or credential import on loopback.
+    initLocalFrame();
+    appConfig = { authMode: 'anonymous', githubAuthEnabled: false,
+      githubAuthRequired: false, turnstileEnabled: false };
+    showAuthSection();
+    const title = document.querySelector<HTMLElement>('.auth-connection-title')!;
+    title.dataset.i18n = 'local.title';
+    title.textContent = t('local.title');
+    if (window === window.top) {
+      const manage = document.createElement('a');
+      manage.href = '/site-trust';
+      manage.target = '_blank';
+      manage.rel = 'noopener noreferrer';
+      manage.dataset.i18n = 'local.trustedSites';
+      manage.textContent = t('local.trustedSites');
+      manage.className = 'local-site-trust text-xs text-primary mt-4';
+      document.querySelector('#auth-section main > .cyber-box')?.append(manage);
+    }
+    document.title = 'CloudSSH Local';
+    finishAppLoading();
+    return;
   }
 
   const shareToken = takeShareTokenFromLocation();

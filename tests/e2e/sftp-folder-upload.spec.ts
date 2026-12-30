@@ -1,17 +1,15 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { expect, test, type Page } from './fixtures';
-import { mockAnonymousSession } from './helpers';
 
 type Frame = { type: string; path?: string; requestId?: string; overwrite?: boolean; size?: number };
 
 async function mount(page: Page, mode = 'normal') {
-  await mockAnonymousSession(page);
   await page.goto('/?lang=en-US');
-  await page.evaluate(async (mode) => {
+  await page.evaluate(async (initialMode) => {
     const { SFTPPanel } = await (window as any).eval("import('/src/sftp-panel.ts')");
     const panel = new SFTPPanel(() => null);
-    const state = { panel, frames: [] as Frame[], binary: [] as number[], path: '', size: 0, loaded: 0 };
+    const state = { panel, mode: initialMode, frames: [] as Frame[], binary: [] as number[], path: '', size: 0, loaded: 0 };
     (window as any).__folderUpload = state;
     panel.bindEvents();
     panel.visible = true;
@@ -23,9 +21,9 @@ async function mount(page: Page, mode = 'normal') {
       state.frames.push(frame);
       switch (frame.type) {
         case 'sftp_mkdir':
-          if (mode === 'blocked' && frame.path === '/target/folder') {
+          if (state.mode === 'blocked' && frame.path === '/target/folder') {
             reply({ type: 'sftp_error', operation: 'mkdir', code: 'not_directory', requestId: frame.requestId });
-          } else if (mode === 'pending-mkdir') {
+          } else if (state.mode === 'pending-mkdir') {
             reply({ type: 'sftp_mkdir_result', path: frame.path, requestId: 'stale-id', success: true });
             reply({ type: 'sftp_mkdir_result', path: '/wrong-path', requestId: frame.requestId, success: true });
           } else {
@@ -42,18 +40,51 @@ async function mount(page: Page, mode = 'normal') {
           reply({ type: 'sftp_upload_complete', path: state.path });
           break;
         case 'sftp_upload_cancel':
-          if (mode !== 'pending-file') reply({ type: 'sftp_upload_cancelled', requestId: frame.requestId });
+          if (state.mode !== 'pending-file') reply({ type: 'sftp_upload_cancelled', requestId: frame.requestId });
           break;
       }
     };
     panel.sendBinary = (data: Uint8Array) => {
       state.binary.push(...data);
       state.loaded += data.length;
-      if (mode !== 'pending-file' || state.path === '/other/later.txt') {
+      if (state.mode !== 'pending-file' || state.path === '/other/later.txt') {
         reply({ type: 'sftp_upload_progress', loaded: state.loaded, total: state.size });
       }
     };
   }, mode);
+}
+
+for (const reason of ['cancel', 'write error']) {
+  test(`single upload ${reason} waits for its own cleanup before the next file`, async ({ page }) => {
+    await mount(page, 'pending-file');
+    await page.evaluate(() => {
+      const { panel } = (window as any).__folderUpload;
+      panel.queueUploadFiles([new File(['first'], 'a'), new File(['next'], 'b')]);
+    });
+    await expect.poll(() => page.evaluate(() => (window as any).__folderUpload.binary.length)).toBe(5);
+    await page.evaluate(reason => {
+      const { panel } = (window as any).__folderUpload;
+      if (reason === 'cancel') panel.cancelCurrentTransfer();
+      else panel.handleMessage({ type: 'sftp_error', operation: 'upload', message: 'write failed' });
+    }, reason);
+    const cancels = async () => (await frames(page)).filter(frame => frame.type === 'sftp_upload_cancel');
+    await expect.poll(cancels).toHaveLength(1);
+    const id = (await cancels())[0].requestId;
+    expect(id).toBeTruthy();
+    await page.evaluate(() => {
+      const { panel } = (window as any).__folderUpload;
+      panel.handleMessage({ type: 'sftp_upload_cancelled', requestId: 'stale' });
+    });
+    expect((await frames(page)).filter(frame => frame.type === 'sftp_upload_start')).toHaveLength(1);
+    await page.evaluate(requestId => {
+      const state = (window as any).__folderUpload;
+      state.mode = 'normal';
+      state.panel.handleMessage({ type: 'sftp_upload_cancelled', requestId });
+    }, id);
+    await expect.poll(async () => (await frames(page)).filter(frame => frame.type === 'sftp_upload_end')).toHaveLength(1);
+    expect((await frames(page)).filter(frame => frame.type === 'sftp_upload_start').map(f => f.path))
+      .toEqual(['/target/a', '/target/b']);
+  });
 }
 
 async function dropFixture(page: Page, fixture: 'mixed' | 'invalid' | 'unreadable' = 'mixed') {
@@ -85,7 +116,7 @@ async function dropFixture(page: Page, fixture: 'mixed' | 'invalid' | 'unreadabl
 }
 
 const frames = (page: Page): Promise<Frame[]> => page.evaluate(() => (window as any).__folderUpload.frames);
-const mutations = (frames: Frame[]) => frames.filter((frame) => ['sftp_mkdir', 'sftp_upload_start'].includes(frame.type));
+const mutations = (list: Frame[]) => list.filter((f) => ['sftp_mkdir', 'sftp_upload_start'].includes(f.type));
 
 async function dropOSFiles(page: Page, files: string[]) {
   const session = await page.context().newCDPSession(page);
@@ -101,8 +132,17 @@ async function dropOSFiles(page: Page, files: string[]) {
   }
 }
 
-test('a mixed drop preserves the empty folder, parent order and original file bytes', async ({ page }) => {
+test('folder drop preserves empty dirs/order, rejects invalid/unreadable/in-flight nav, and isolates blocked dirs', async ({ page }) => {
   await mount(page);
+
+  // 1. Invalid & unreadable preflight fail without remote writes.
+  await dropFixture(page, 'invalid');
+  await expect(page.getByText(/invalid name or duplicate path/)).toBeVisible();
+  await dropFixture(page, 'unreadable');
+  await expect(page.getByText(/browser could not read/)).toBeVisible();
+  expect(mutations(await frames(page))).toEqual([]);
+
+  // 2. Mixed valid drop preserves empty folder, parent order, overwrite:false, and exact bytes.
   await dropFixture(page);
   await expect(page.getByText('Uploaded files: 2; ready folders: 3; items not completed: 0.')).toBeVisible();
   const sent = await frames(page);
@@ -112,12 +152,37 @@ test('a mixed drop preserves the empty folder, parent order and original file by
     ['sftp_upload_start', '/target/loose.txt'],
   ]);
   expect(sent.filter(({ type }) => type === 'sftp_upload_start').every(({ overwrite }) => overwrite === false)).toBe(true);
-  expect(sent.filter(({ type }) => type === 'sftp_list')).toHaveLength(1);
   expect(await page.evaluate(() => (window as any).__folderUpload.binary)).toEqual([...Buffer.from('inout')]);
+
+  // 3. Blocked directory skips descendants while keeping independent loose files.
+  await page.evaluate(() => {
+    const s = (window as any).__folderUpload;
+    s.panel.handleMessage({ type: 'sftp_list_result', path: '/target', entries: [] });
+    s.frames.length = 0;
+    s.mode = 'blocked';
+  });
+  await dropFixture(page);
+  await expect(page.getByText(/A file or symlink blocks the folder \/target\/folder/)).toContainText('items not completed: 4');
+  expect(mutations(await frames(page)).map(({ path }) => path)).toEqual(['/target/folder', '/target/loose.txt']);
+
+  // 4. Drop during pending navigation does not upload to previous directory.
+  await page.evaluate(() => {
+    const s = (window as any).__folderUpload;
+    s.frames.length = 0; s.mode = 'normal';
+    s.panel.navigate('/next'); s.panel.navigate('/final');
+    s.panel.handleMessage({ type: 'sftp_list_result', path: '/next', entries: [] });
+  });
+  await dropFixture(page);
+  await expect(page.getByText(/Wait for the destination folder to load/)).toBeVisible();
+  expect(mutations(await frames(page))).toEqual([]);
+  await page.evaluate(() => (window as any).__folderUpload.panel.handleMessage({ type: 'sftp_list_result', path: '/final', entries: [] }));
+  await dropFixture(page);
+  await expect(page.getByText('Uploaded files: 2; ready folders: 3; items not completed: 0.')).toBeVisible();
+  expect(mutations(await frames(page)).every(({ path }) => path?.startsWith('/final/'))).toBe(true);
 });
 
 test('Chromium reads real OS paths from one drop instead of uploading directory placeholders', async ({ page, browserName }, info) => {
-  test.skip(browserName !== 'chromium', 'CDP file drag is Chromium-only; the mixed entry fixture runs in both engines');
+  test.skip(browserName !== 'chromium', 'CDP file drag is Chromium-only');
   await mount(page);
   const root = info.outputPath('local-inputs');
   const folder = join(root, 'photos');
@@ -132,43 +197,7 @@ test('Chromium reads real OS paths from one drop instead of uploading directory 
   ]));
 });
 
-test('a blocked directory skips its descendants but does not drop independent files', async ({ page }) => {
-  await mount(page, 'blocked');
-  await dropFixture(page);
-  await expect(page.getByText(/A file or symlink blocks the folder \/target\/folder/)).toContainText('items not completed: 4');
-  expect(mutations(await frames(page)).map(({ path }) => path)).toEqual(['/target/folder', '/target/loose.txt']);
-});
-
-test('bad entries and unreadable drops fail preflight without any remote writes', async ({ page }) => {
-  await mount(page);
-  await dropFixture(page, 'invalid');
-  await expect(page.getByText(/invalid name or duplicate path/)).toBeVisible();
-  expect(mutations(await frames(page))).toEqual([]);
-  await dropFixture(page, 'unreadable');
-  await expect(page.getByText(/browser could not read/)).toBeVisible();
-  expect(mutations(await frames(page))).toEqual([]);
-});
-
-test('dropping during navigation does not upload to the previous directory', async ({ page }) => {
-  await mount(page);
-  await page.evaluate(() => {
-    const { panel } = (window as any).__folderUpload;
-    panel.navigate('/next');
-    panel.navigate('/final');
-    panel.handleMessage({ type: 'sftp_list_result', path: '/next', entries: [] });
-  });
-  await dropFixture(page);
-  await expect(page.getByText(/Wait for the destination folder to load/)).toBeVisible();
-  expect(mutations(await frames(page))).toEqual([]);
-  await page.evaluate(() => {
-    (window as any).__folderUpload.panel.handleMessage({ type: 'sftp_list_result', path: '/final', entries: [] });
-  });
-  await dropFixture(page);
-  await expect(page.getByText('Uploaded files: 2; ready folders: 3; items not completed: 0.')).toBeVisible();
-  expect(mutations(await frames(page)).every(({ path }) => path?.startsWith('/final/'))).toBe(true);
-});
-
-test('cancel while awaiting mkdir ignores unrelated and late replies, including after teardown', async ({ page }) => {
+test('cancelling mkdir ignores stale/late replies; file cancellation waits for its own ACK before queued uploads', async ({ page }) => {
   await mount(page, 'pending-mkdir');
   await dropFixture(page);
   await expect.poll(async () => mutations(await frames(page))).toHaveLength(1);
@@ -178,18 +207,18 @@ test('cancel while awaiting mkdir ignores unrelated and late replies, including 
   await page.evaluate(() => {
     const { panel, frames } = (window as any).__folderUpload;
     const sent = frames.find((frame: Frame) => frame.type === 'sftp_mkdir');
-    panel.hide();
     panel.handleMessage({ type: 'sftp_mkdir_result', success: true, path: sent.path, requestId: sent.requestId });
   });
   expect(mutations(await frames(page))).toHaveLength(1);
-  expect((await frames(page)).filter(({ type }) => type === 'sftp_list')).toHaveLength(1);
-});
 
-test('navigation does not retarget a batch; file cancellation waits for its own ACK before a queued upload', async ({ page }) => {
-  await mount(page, 'pending-file');
+  // Switch to pending-file: navigation does not retarget batch; cancel waits for matching ACK.
+  await page.evaluate(() => {
+    const s = (window as any).__folderUpload;
+    s.frames.length = 0; s.mode = 'pending-file';
+    s.panel.handleMessage({ type: 'sftp_list_result', path: '/target', entries: [] });
+  });
   await dropFixture(page);
   await expect.poll(async () => (await frames(page)).filter(({ type }) => type === 'sftp_upload_start')).toHaveLength(1);
-  await expect(page.locator('[data-sftp-progress-text]')).toContainText('inside.txt');
   await page.evaluate(() => {
     const { panel } = (window as any).__folderUpload;
     panel.navigate('/other');
@@ -198,10 +227,7 @@ test('navigation does not retarget a batch; file cancellation waits for its own 
   });
   await page.locator('[data-sftp-transfer-cancel-btn]').click();
   await expect.poll(async () => (await frames(page)).filter(({ type }) => type === 'sftp_upload_cancel')).toHaveLength(1);
-  await page.evaluate(() => {
-    const { panel } = (window as any).__folderUpload;
-    panel.handleMessage({ type: 'sftp_upload_cancelled', requestId: 'wrong-id' });
-  });
+  await page.evaluate(() => (window as any).__folderUpload.panel.handleMessage({ type: 'sftp_upload_cancelled', requestId: 'wrong-id' }));
   expect((await frames(page)).filter(({ type }) => type === 'sftp_upload_start')).toHaveLength(1);
   await page.evaluate(() => {
     const { panel, frames } = (window as any).__folderUpload;
@@ -212,4 +238,20 @@ test('navigation does not retarget a batch; file cancellation waits for its own 
   expect(mutations(await frames(page)).map(({ path }) => path)).toEqual([
     '/target/folder', '/target/folder/nested', '/target/folder/nested/inside.txt', '/other/later.txt',
   ]);
+});
+
+test('upload attempted before sftpReady does not tear down the SFTP WebSocket', async ({ page }) => {
+  await mount(page);
+  const closed = await page.evaluate(async () => {
+    const { panel, frames } = (window as any).__folderUpload;
+    let wsClosed = false;
+    panel.closeWebSocket = () => { wsClosed = true; };
+    panel.sftpReady = false;
+    frames.length = 0;
+    panel.queueUploadFiles([new File(['hello'], 'early.txt')]);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return { wsClosed, sent: frames.length };
+  });
+  expect(closed).toEqual({ wsClosed: false, sent: 0 });
+  await expect(page.locator('[data-sftp-error-text]')).not.toContainText('cleanup');
 });

@@ -12,11 +12,12 @@ CloudSSH 的「打开桌面」优先用 WebRTC 将浏览器接到目标 Windows 
 
 **Access 部署**：浏览器仍按站点策略登录。若站点以 Cloudflare Access 保护，Windows 安装器也需要允许访问**该站点**的独立 Service Auth 凭据，在安装器内录入。它不是 Windows 密码、Tunnel 安装令牌或目标隧道的 Service Token。不要为此配置 Bypass；如果策略要求桌面字节必须经过 Access/Tunnel，应只用中继并且不要绑定连接器。
 
-**安装包来源**：正式站下载维护者通过官方 CI 发布的固定 ZIP，安装器不使用 Authenticode；Windows 可能提示未知发布者，受管机器可能按本机策略阻止安装。核对官方来源及 SHA-256，遵守系统策略，不要关闭防护。官方 `test` 可下载与当前提交对应的测试构建，仅用于受控测试。缺少正式发行包时提示暂不可下载，不以测试构建代替。两种部署都不需要额外 Worker 密钥。
+**安装包来源**：正式站下载官方 CI 自动验证并发布的固定 ZIP，安装器不使用 Authenticode；Windows 可能提示未知发布者，受管机器可能按本机策略阻止安装。核对官方来源及 SHA-256，遵守系统策略，不要关闭防护。官方 `test` 可下载与当前提交对应的测试构建，仅用于受控测试。缺少正式发行包时提示暂不可下载，不以测试构建代替。两种部署都不需要额外 Worker 密钥。
 
 ## 运行、撤销与问题排查
 
 - Windows 服务 **CloudSSH RDP Connector** 开机自动启动；关闭安装器窗口不影响它。它以 LocalService 运行，仅为已授权的会话连接本机 `127.0.0.1` 上站点授权的 RDP 端口（默认 3389），不监听管理端口、不做网段代理、不安装驱动。站点身份、设备私钥和可选的站点 Access 凭据由机器范围 DPAPI + 目录 ACL 保存，仅服务 SID、Administrators 和 SYSTEM 可读；不是 TPM/硬件保险库，也不防操作系统被控制。
+- 待机信令暂时断开时，连接器会重连待机服务，不会主动断开已建立的直连桌面，也不会同时接受第二个桌面。连接器停止或收到解绑通知时仍会关闭活动连接。
 - 在 CloudSSH **编辑设备 → WebRTC直连配置 → 取消绑定**，会关闭旧连接器及其活动直连；普通中继（如有配置）不受影响。删除设备、换目标/线路/公网端口同样撤销绑定；单纯改名称或 Windows 登录凭据仍保留设备身份。需要换域名时在原账号取消绑定，再在正确域名重新安装/绑定。Windows 上再次运行安装器可看服务状态并卸载。解绑或卸载不强制注销 Windows 桌面。
 - 连接器离线：先检查 Windows 服务、系统时间、目标 Windows 到实际站点域名的 HTTPS/WSS 连通性及边缘 Access（国内云机房直连 `*.workers.dev` 易受阻断或高丢包，出现 `challenge: site unreachable` 等报错时建议为站点绑定自定义域名）。浏览器和连接器都使用 [Cloudflare STUN 官方端口](https://developers.cloudflare.com/realtime/realtimekit/platform/network-allowlist/) `stun.cloudflare.com:3478/UDP` 与 `53/UDP`；不使用 TURN，STUN 可达不代表对等 UDP 一定可达。STUN 与对端会看到建立连接需要的地址。受限网络有备用中继才可切换。
 - 在线但使用中继：在 Edge 开发者工具 Console 启用「详细」（Verbose）并筛选 `CloudSSH WebRTC`。重新连接后，`phase=pair` 或 `phase=answer` 超时，再结合 Windows「应用程序」事件日志 `CloudSSHRdpConnector`（如 `Desktop did not start (signaling_attach)`）检查 Windows 回连站点信令的 HTTPS/WSS 连通性；`source=deadline`、`phase=opening`、`ice=checking` 表示信令已完成，但约 14 秒预检内没有可用路径或未就绪，`afterAnswerMs` 是浏览器实际应用应答后的时长。排查时请**彻底退出**浏览器端代理/VPN（TUN/Fake-IP 模式常将出口变成对称 NAT 并阻断 IPv6，仅切换直连/规则模式往往仍走虚拟网卡）；若本机无代理且双方均有 `srflx` 候选仍打洞失败，再核查云服务器安全组是否拦截入站 UDP（如阿里云 ECS 默认未放行入站 UDP 时可能拦住对端打洞包）或对端为对称 NAT。没有 `srflx` 可能是 STUN 或策略问题，不足以否定可达的公网 `host` 候选。`source=answer` 表示浏览器拒绝应答；数据通道已 `open` 但未就绪时，再看 Windows 事件日志，例如 `local_rdp_unavailable`。诊断只在本地输出阶段、用时、状态、候选类别数量或固定原因，不输出地址、SDP、票据或凭据。
@@ -27,7 +28,7 @@ CloudSSH 的「打开桌面」优先用 WebRTC 将浏览器接到目标 Windows 
 ## 维护者打包、发布与验证
 
 - 常规 Worker 部署由版本化的发布资源提供下载，**不构建或打包 Go**。已登录同源 `POST /api/rdp/profiles/:id/connector-setup` 从固定发布源验证有界 ZIP，将授权加入同一归档，不解压、重压或修改原 EXE；最终用户不需要进入 GitHub。专用 ZIP 私有、禁止缓存，旧手动确认授权不转换，首个已签名的设备待机握手才持久绑定。`RdpAuthorityDO` 的 v4 迁移在两个环境均已绑定；部署无需额外 Secret。首次绑定时 DO 生成随机签名根密钥，重启/升级不会重建，不能手工从一个部署复制到另一个部署。签名根与账号数据库不是外部 KMS。
-- 官方 CI **RDP Windows connector** 产出 `rdp-connector-release-<commit>`，内含 `cloudssh-rdp-connector-windows-amd64.zip` 和 `SHA256SUMS`；独立 Windows runner 验证 DPAPI、目录 ACL 与 LocalService 启停。维护者核对提交并等两个作业都通过后，下载这两份文件，发布到官方仓库的 **`rdp-connector-v3`** Release（文件名不变）。CI 不自动发布，正式包不要求 Authenticode 或时间戳。发布前后核对哈希与下载，不以 CI 产物临时直链替代。
+- 官方 CI **RDP Windows connector** 仅在 `test` 推送（相关路径变更）或手动触发时独立运行，并在官方 `main` 推送通过生产核验后由 `deploy.yml` 通过 `workflow_call` 调用；它产出 `rdp-connector-release-<commit>`（内含 `cloudssh-rdp-connector-windows-amd64.zip` 和 `SHA256SUMS`），并由独立 Windows runner 验证 DPAPI、目录 ACL 与 LocalService 启停。两个作业都通过且校验成功后，`release-components` 作业以先暂存校验、后切换替换（异常自动恢复）的方式更新 **CloudSSH RDP Connector (Windows x64)** 的 ZIP 和校验文件。沿用旧站依赖的固定标签 `rdp-connector-v3`，不按版本新增或删除 Release；构建标识取自生产 Go 源码、模块文件、打包脚本和许可声明，未变化时复用现有附件。核对源码请使用发布说明中的提交链接。设备专属包仍然只能从站内下载。正式包不要求 Authenticode 或时间戳。
 - 本地可以运行 `bash scripts/build-rdp-peer.sh`（Go ≥1.24）构建，再执行 `bash scripts/package-rdp-connector.sh dist/rdp-connector dist/rdp-release`（Bash、zip）。打包校验候选 EXE 的 SHA-256，归档只包含 EXE、许可证和内层哈希；外层哈希校验整个正式 ZIP。授权文件只由站点按设备动态注入，不进 Release。
 - 官方 `test` 部署复用打包器生成提交内的 ZIP，并显式用 `rdp-preview-entry.ts` 提供测试下载；正式入口 `rdp-entry.ts` 不嵌入该二进制。常规 Git 集成也不隐式构建连接器；不要把测试入口用于生产。
 - `pnpm run build:frontend && node scripts/test-rdp-peer.mjs` 使用回环 HTTPS、真实 workerd 的签名 DO 及 UserDBDO、Pion 和 Chromium（需 zip/unzip）；加 `--webkit` 使用 WebKit，加 `--tunnel` 验证保留 Cloudflare Tunnel 线路与凭据的备用路径（默认验证公网 TCP）。验证专用 ZIP 完整可解压、EXE 字节不变、自动绑定、进程重启 + 新浏览器登录、首次证书确认信令、2 MiB 分片流控、续租与编辑关闭、ICE 不可用时预登录回退且只启动一次客户端。`--blocked-ice` 在回环保留实际信令和 SDP 应答，将两端测试候选指向不回复的回环 UDP 套接字，验证 ICE 在 `checking` 时被直连截止收口，并记录不含敏感数据的诊断。加 `--native` 验证随包 FreeRDP TCP 首个 X.224 包；不使用真实 Windows 凭据。仍需在 Windows 真机分别测试安装、服务重启、换浏览器直连、无公网 RDP 的「连接器」模式、禁 UDP 的备用路径及解绑，记录两条线路的首帧与操作延迟。

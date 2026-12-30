@@ -1,8 +1,10 @@
 import { AgentPanel, type AgentReconnectCarryover } from './agent/agent-panel';
+import { LocalAgentClient } from './agent/local-agent-client';
 import { copyTextToClipboard } from './clipboard';
 import { maskIPAddress } from './host-display';
 import { t } from './i18n';
 import { getNetworkQuality } from './network-quality';
+import { LOCAL_APP } from './local-session';
 import { SFTPPanel } from './sftp-panel';
 import { SSHTerminal, type SSHHostInfo, type TerminalSelectionAnchor } from './terminal';
 import { notify } from './ui-feedback';
@@ -15,6 +17,7 @@ export interface TabInfo {
   terminal: SSHTerminal;
   sftpPanel: SFTPPanel | null;
   agentPanel: AgentPanel | null;
+  localAgentClient: LocalAgentClient | null;
   containerEl: HTMLElement;
   hostInfo?: SSHHostInfo;
   state: TabState;
@@ -61,7 +64,7 @@ export class TabManager {
   private onTabsChanged?: () => void;
 
   /** 克隆会话请求回调 */
-  private onDuplicateTab?: (tab: TabInfo) => void;
+  private onDuplicateTab?: (tab: TabInfo, click: MouseEvent) => void;
 
   constructor(tabBarId: string, terminalAreaId: string) {
     this.tabBarEl = document.getElementById(tabBarId)!;
@@ -89,7 +92,7 @@ export class TabManager {
     this.onTabsChanged = handler;
   }
 
-  setDuplicateTabHandler(handler: (tab: TabInfo) => void): void {
+  setDuplicateTabHandler(handler: (tab: TabInfo, click: MouseEvent) => void): void {
     this.onDuplicateTab = handler;
   }
 
@@ -121,6 +124,7 @@ export class TabManager {
       const tab = this.tabs.get(id);
       if (!tab) return;
       tab.state = 'connecting';
+      tab.cfLatency = tab.cfColo = tab.wsLatency = undefined;
       this.renderTabBar();
       if (this.activeTabId === id) this.updateStatusBar(tab);
     });
@@ -141,6 +145,10 @@ export class TabManager {
           tab.sftpPanel = null;
         }
         // A transport interruption must not destroy the surviving Agent task UI.
+        if (tab.localAgentClient) {
+          tab.localAgentClient.dispose();
+          tab.localAgentClient = null;
+        }
         if (tab.agentPanel) {
           if (willReconnect) tab.agentPanel.suspendConnection();
           else {
@@ -158,8 +166,13 @@ export class TabManager {
     terminal.setSessionReadyHandler((resumed = false) => {
       const tab = this.tabs.get(id);
       if (tab) {
+        const localSocket = tab.terminal.getLocalSocket();
+        // Only the Worker SSH transport can resume an existing Agent session.
+        const resumeAgent = resumed && !localSocket;
         let carryover: AgentReconnectCarryover | null = null;
-        if (!resumed && tab.agentPanel) {
+        if (!resumeAgent && tab.agentPanel) {
+          tab.localAgentClient?.dispose();
+          tab.localAgentClient = null;
           carryover = tab.agentPanel.exportReconnectCarryover();
           if (tab.agentPanel.hasActiveTask()) {
             notify(t('agent.previousSessionEnded'), { variant: 'warning' });
@@ -180,17 +193,30 @@ export class TabManager {
         }
         tab.sftpPanel.handleSSHReady();
 
-        // 初始化 Agent 面板（仅登录用户）
+        // 本地执行不改变云端服务器身份；仅局域网设备禁用服务器记忆与草稿。
         if (this.githubId !== null && !tab.agentPanel) {
-          tab.agentPanel = new AgentPanel(
-            document.body, true, tab.hostInfo?.serverId, this.githubId, carryover
+          const isLocalDevice = Boolean(tab.hostInfo?.isLocal);
+          const panel = new AgentPanel(
+            document.body, true, isLocalDevice ? undefined : tab.hostInfo?.serverId,
+            this.githubId, carryover, isLocalDevice
           );
+          tab.agentPanel = panel;
           this.syncAgentPresentation(tab);
-          tab.agentPanel.render();
-          tab.agentPanel.setWebSocketSend((data: string) =>
-            tab.terminal.sendWebSocketMessage(data)
-          );
-          tab.agentPanel.setTerminalFillHandler(
+          panel.render();
+          if (localSocket) {
+            const client = new LocalAgentClient(
+              localSocket,
+              (lines, chars) => tab.terminal.getRecentOutput(lines, chars),
+              msg => panel.handleAgentFrame(msg),
+              unexpected => panel.onLocalAgentDisconnect(unexpected)
+            );
+            tab.localAgentClient = client;
+            panel.setWebSocketSend(data => client.send(data));
+          } else {
+            panel.setWebSocketSend(data => tab.terminal.sendWebSocketMessage(data));
+            tab.terminal.setAgentFrameHandler(msg => panel.handleAgentFrame(msg));
+          }
+          panel.setTerminalFillHandler(
             () => ({
               label: this.getTerminalTargetLabel(tab),
               available: this.activeTabId === tab.id && tab.state === 'connected',
@@ -201,19 +227,16 @@ export class TabManager {
               return tab.terminal.fillInput(command);
             }
           );
-          tab.terminal.setAgentFrameHandler((msg: any) => {
-            tab.agentPanel?.handleAgentFrame(msg);
-          });
           // 互斥联动：Agent 打开前自动收起 SFTP 面板
-          tab.agentPanel.setBeforeShowHandler(() => {
+          panel.setBeforeShowHandler(() => {
             tab.sftpPanel?.hide();
           });
           // AgentPanel 展开/收起时触发终端重新适配尺寸
-          tab.agentPanel.setLayoutChangeHandler(() => tab.terminal.fit());
+          panel.setLayoutChangeHandler(() => tab.terminal.fit());
           this.updateSelectionAction(tab);
-          if (carryover?.wasVisible) tab.agentPanel.show();
+          if (carryover?.wasVisible) panel.show();
         }
-        if (resumed) tab.agentPanel?.resumeConnection();
+        if (resumeAgent) tab.agentPanel?.resumeConnection();
       }
     });
 
@@ -241,6 +264,7 @@ export class TabManager {
       terminal,
       sftpPanel: null,
       agentPanel: null,
+      localAgentClient: null,
       containerEl,
       hostInfo,
       state: 'connecting',
@@ -362,6 +386,10 @@ export class TabManager {
       tab.sftpPanel.dispose();
       tab.sftpPanel = null;
     }
+    if (tab.localAgentClient) {
+      tab.localAgentClient.dispose();
+      tab.localAgentClient = null;
+    }
     if (tab.agentPanel) {
       tab.agentPanel.dispose();
       tab.agentPanel = null;
@@ -396,6 +424,10 @@ export class TabManager {
       if (tab.sftpPanel) {
         tab.sftpPanel.dispose();
         tab.sftpPanel = null;
+      }
+      if (tab.localAgentClient) {
+        tab.localAgentClient.dispose();
+        tab.localAgentClient = null;
       }
       if (tab.agentPanel) {
         tab.agentPanel.dispose();
@@ -467,6 +499,8 @@ export class TabManager {
     if (tab.sftpPanel) {
       tab.sftpPanel.hide();
     }
+    tab.localAgentClient?.dispose();
+    tab.localAgentClient = null;
     tab.agentPanel?.rejectPendingConfirmation(false);
     tab.agentPanel?.clearTerminalSelectionContext();
     tab.terminal.disconnect();
@@ -511,6 +545,7 @@ export class TabManager {
       const isNewlyActive = tab.id === this.activeTabId && this.activeTabId !== this.lastRenderedActiveId;
       tabEl.className = `tab-item${tab.id === this.activeTabId ? ' active' : ''}${tab.state === 'disconnected' ? ' disconnected' : ''}${isNew ? ' tab-item--enter' : ''}${isNewlyActive ? ' tab-item--activate' : ''}`;
       tabEl.dataset.tabId = tab.id;
+      if (tab.hostInfo?.isLocal) tabEl.dataset.local = 'true';
 
       // 状态指示点
       const dot = document.createElement('span');
@@ -672,8 +707,8 @@ export class TabManager {
         label: t('terminal.duplicateTab'),
         icon: 'content_copy',
         disabled: !tab.hostInfo?.serverId || this.githubId === null,
-        action: () => {
-          this.runAfterTransferConfirmation(() => this.onDuplicateTab?.(tab));
+        action: (click: MouseEvent) => {
+          this.runAfterTransferConfirmation(() => this.onDuplicateTab?.(tab, click));
         },
       },
       {
@@ -704,7 +739,7 @@ export class TabManager {
       itemEl.addEventListener('click', (e) => {
         e.stopPropagation();
         this.hideTabContextMenu();
-        item.action();
+        item.action(e);
       });
       menu.appendChild(itemEl);
     }
@@ -834,18 +869,35 @@ export class TabManager {
     const termInfo = document.getElementById('term-info');
     if (termInfo) {
       if (tab.state === 'connected') {
+        const local = LOCAL_APP || tab.hostInfo?.isLocal;
+        const direct = tab.terminal.getLocalSocket()?.smartRoute;
         const latencyItems: { label: string; quality: string }[] = [];
-        if (tab.cfLatency !== undefined) {
+        if (direct || (!local && tab.hostInfo?.routeObserver)) {
+          // Only display a total once both the SSH and browser legs are known.
+          const label = t(direct ? 'routing.direct' : 'routing.relay');
+          if (tab.cfLatency === undefined || tab.wsLatency === undefined) {
+            termInfo.textContent = label;
+            return;
+          }
+          const rtt = tab.cfLatency + tab.wsLatency;
           latencyItems.push({
-            label: `CF-${tab.cfColo || 'UNK'}: ${tab.cfLatency}ms`,
-            quality: getNetworkQuality(tab.cfLatency, 'cf'),
+            label: `${label} · ${rtt}ms`,
+            quality: getNetworkQuality(rtt, 'ws'),
           });
-        }
-        if (tab.wsLatency !== undefined) {
-          latencyItems.push({
-            label: `RTT: ${tab.wsLatency}ms`,
-            quality: getNetworkQuality(tab.wsLatency, 'ws'),
-          });
+        } else {
+          if (tab.cfLatency !== undefined) {
+            latencyItems.push({
+              label: local ? `${t('local.title')}: ${tab.cfLatency}ms` :
+                `CF-${tab.cfColo || 'UNK'}: ${tab.cfLatency}ms`,
+              quality: getNetworkQuality(tab.cfLatency, 'cf'),
+            });
+          }
+          if (!local && tab.wsLatency !== undefined) {
+            latencyItems.push({
+              label: `RTT: ${tab.wsLatency}ms`,
+              quality: getNetworkQuality(tab.wsLatency, 'ws'),
+            });
+          }
         }
         if (latencyItems.length > 0) {
           const fragment = document.createDocumentFragment();

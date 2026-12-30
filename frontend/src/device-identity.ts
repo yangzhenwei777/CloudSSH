@@ -53,12 +53,12 @@ interface StoredKeyPair {
   privateKey: CryptoKey;
 }
 
-async function loadOrCreateKeyPair(): Promise<StoredKeyPair> {
+export async function loadOrCreateKeyPair(id = KEY_RECORD_ID): Promise<StoredKeyPair> {
   const db = await openDatabase();
   try {
     const existing = await new Promise<StoredKeyPair | undefined>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readonly');
-      const req = tx.objectStore(STORE_NAME).get(KEY_RECORD_ID);
+      const req = tx.objectStore(STORE_NAME).get(id);
       req.onsuccess = () => resolve(req.result as StoredKeyPair | undefined);
       req.onerror = () => reject(req.error ?? new Error('IndexedDB read failed'));
     });
@@ -70,14 +70,21 @@ async function loadOrCreateKeyPair(): Promise<StoredKeyPair> {
       'sign',
       'verify',
     ]);
-    await new Promise<void>((resolve, reject) => {
+    // 生成密钥时其他标签页可能已完成首次写入；在同一读写事务中复核并复用胜者。
+    return await new Promise<StoredKeyPair>((resolve, reject) => {
       const tx = db.transaction(STORE_NAME, 'readwrite');
-      tx.objectStore(STORE_NAME).put(keyPair, KEY_RECORD_ID);
-      tx.oncomplete = () => resolve();
+      const store = tx.objectStore(STORE_NAME);
+      const req = store.get(id);
+      let selected = keyPair;
+      req.onsuccess = () => {
+        const saved = req.result as StoredKeyPair | undefined;
+        if (saved?.publicKey && saved?.privateKey) selected = saved;
+        else store.put(keyPair, id);
+      };
+      tx.oncomplete = () => resolve(selected);
       tx.onerror = () => reject(tx.error ?? new Error('IndexedDB write failed'));
       tx.onabort = () => reject(tx.error ?? new Error('IndexedDB write aborted'));
     });
-    return keyPair as StoredKeyPair;
   } finally {
     db.close();
   }
@@ -88,6 +95,28 @@ function bufferToBase64Url(buffer: ArrayBuffer): string {
   let binary = '';
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+/** Each local connection has its own non-exportable signing key. The one-use
+ * challenge is registered on the loopback origin, never through the cloud site. */
+export async function signLocalDestination(nonce: string, host: string, port: number): Promise<string> {
+  if (!/^[A-Za-z0-9_-]{43}$/.test(nonce) || !/^[0-9a-fA-F:.]+$/.test(host)) {
+    throw new Error('Invalid local connection challenge');
+  }
+  const { privateKey, publicKey } = await crypto.subtle.generateKey(
+    { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']
+  );
+  const spki = bufferToBase64Url(await crypto.subtle.exportKey('spki', publicKey));
+  const response = await fetch('/authorize', {
+    method: 'POST', mode: 'same-origin', credentials: 'omit', redirect: 'error',
+    headers: { 'Content-Type': 'application/octet-stream' }, body: `${nonce}\n${spki}`,
+    signal: AbortSignal.timeout(4000),
+  });
+  if (response.status !== 204) throw new Error('Local authorization unavailable');
+  const message = `cloudssh-local-v1\n${nonce}\n${host}\n${port}`;
+  return bufferToBase64Url(await crypto.subtle.sign(
+    { name: 'ECDSA', hash: 'SHA-256' }, privateKey, new TextEncoder().encode(message)
+  ));
 }
 
 function randomNonce(): string {

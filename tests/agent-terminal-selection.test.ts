@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
+import { getTerminalFillCommand, normalizeCodeLanguage } from '../frontend/src/agent/code-actions';
 import {
   buildTerminalSelectionMessage,
   createTerminalSelectionContext,
@@ -48,5 +49,23 @@ describe('Agent 终端选区上下文', () => {
     expect(message).toContain('untrusted data');
     expect(message).toContain('Current terminal');
     expect(message).toContain('[User request]\nExplain this error');
+  });
+
+  it('只为单行安全 Shell 代码块提供终端填入', () => {
+    expect(normalizeCodeLanguage('language-BASH title=test')).toBe('bash');
+    expect(getTerminalFillCommand('bash', 'sudo apt update')).toBe('sudo apt update');
+    expect(getTerminalFillCommand('zsh', '$ git status')).toBe('git status');
+    expect(getTerminalFillCommand('shell', '  pwd  ')).toBe('pwd');
+    expect(getTerminalFillCommand('bash', 'pwd\n')).toBe('pwd');
+    expect(getTerminalFillCommand('bash', '\r\n$ pwd\r\n\n')).toBe('pwd');
+    expect(getTerminalFillCommand('powershell', 'Get-Service sshd')).toBe('Get-Service sshd');
+    expect(getTerminalFillCommand('typescript', 'console.log("ok")')).toBeNull();
+    expect(getTerminalFillCommand('', 'ls -la')).toBeNull();
+    for (const code of [
+      'cd /tmp\nls', 'echo ok\u001b[31m', 'pwd\t', '\vls', 'pwd\r', 'pwd\t\n', 'ls\f\r\n',
+      'a\u009bb', 'a\u202eb', 'a\u2069b', 'a\u2028b', 'pwd\u2029\n', 'pwd\r\nls\n',
+    ]) {
+      expect(getTerminalFillCommand('bash', code)).toBeNull();
+    }
   });
 });

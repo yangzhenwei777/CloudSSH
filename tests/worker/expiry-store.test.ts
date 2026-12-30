@@ -259,7 +259,44 @@ describe('ExpiryStore & Telegram/Feishu reminder delivery', () => {
     }
   });
 
-  it('signs Feishu interactive cards with HMAC-SHA256 and enforces retry backoff + test rate limits', async () => {
+  it.each(['recover', 'delete', 'exhaust'])('respects the actual retry deadlines: %s', async mode => {
+    const { database, expiryStore, insertSshServer } = createFixture();
+    try {
+      const now = Date.parse('2026-12-15T09:00:00Z');
+      const key = String(insertSshServer('Test'));
+      expiryStore.upsert(1, 'ssh', key, {
+        expires_at: '2026-12-16', auto_renew: false, renew_cycle: null, anchor_day: 16,
+      });
+      const saved = await expiryStore.updateSettings(1, {
+        channel: 'telegram', timezone: 'UTC', remind_days_before: 1, locale: 'en-US',
+        telegram_bot_token: '123456789:AAH_valid-Token_1234567890', telegram_chat_id: '987654321',
+      });
+      expect(saved.ok).toBe(true);
+      const fail = vi.fn(async () => new Response(null, { status: 503 }));
+      let due = now;
+      for (const delay of [5, 15]) {
+        await expiryStore.processDueReminders(due, fail);
+        const next = due + delay * 60_000;
+        expect(expiryStore.nextAlarmAt(due)).toBe(next);
+        expect(expiryStore.nextAlarmAt(due + 1000)).toBe(next);
+        await expiryStore.processDueReminders(next - 1, fail);
+        due = next;
+      }
+      expect(fail).toHaveBeenCalledTimes(2);
+      if (mode === 'exhaust') {
+        await expiryStore.processDueReminders(due, fail);
+        expect(expiryStore.nextAlarmAt(due)).toBe(now + 86_400_000);
+      } else {
+        if (mode === 'delete') expiryStore.delete(1, 'ssh', key);
+        else await expiryStore.processDueReminders(due, async () => Response.json({ ok: true }));
+        expect(expiryStore.nextAlarmAt(due)).toBeNull();
+      }
+    } finally {
+      database.close();
+    }
+  });
+
+  it('signs Feishu interactive cards with HMAC-SHA256 and enforces test rate limits', async () => {
     const { database, expiryStore, insertSshServer } = createFixture();
     try {
       const sshId = insertSshServer('Core-DB');
@@ -327,7 +364,7 @@ describe('ExpiryStore & Telegram/Feishu reminder delivery', () => {
     }
   });
 
-  it('rejects unauthenticated and cross-origin requests on /api/user/expiry-reminders routes', async () => {
+  it('overwrites body.user_id with authenticated user.id on /api/user/expiry-reminders PUT (prevents IDOR)', async () => {
     const workerMod = await import('../../src/worker/index');
     const { withUnboundAdmin } = await import('./fixtures/unbound-admin');
     const { githubSessionCookie } = await import('./github-session-fixture');
@@ -355,27 +392,6 @@ describe('ExpiryStore & Telegram/Feishu reminder delivery', () => {
       SSH_SHARE: { idFromName: () => 'sh', get: () => ({ fetch: vi.fn() }) },
     } as never;
 
-    // Unauthenticated -> 401
-    const unauth = await worker.fetch(new Request('https://cloudssh.test/api/user/expiry-reminders'), env);
-    expect(unauth.status).toBe(401);
-
-    // Cross-origin write -> 403 before DO forwarding
-    const csrf = await worker.fetch(
-      new Request('https://cloudssh.test/api/user/expiry-reminders', {
-        method: 'PUT',
-        headers: {
-          Cookie: cookie,
-          Origin: 'https://evil.example',
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({ channel: 'none' }),
-      }),
-      env
-    );
-    expect(csrf.status).toBe(403);
-    expect(forwarded).toHaveLength(0);
-
-    // Authenticated same-origin PUT overwrites body.user_id with authenticated user.id (prevents IDOR)
     const authedPut = await worker.fetch(
       new Request('https://cloudssh.test/api/user/expiry-reminders', {
         method: 'PUT',

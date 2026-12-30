@@ -1,5 +1,6 @@
 import { buildArchiveFilename, SFTP_ARCHIVE_POLICY } from '../../src/sftp-download-policy';
 import { getSFTPUploadPolicy } from '../../src/sftp-upload-policy';
+import type { SessionSocket } from './local-session';
 import {
   type ActiveEditorSession,
   type EditReadErrorCode,
@@ -43,7 +44,7 @@ export interface SFTPFileEntry {
   isLink: boolean;
 }
 
-export type GetSFTPWebSocketUrlFn = () => string | null;
+export type GetSFTPWebSocketUrlFn = () => string | (() => SessionSocket) | null;
 
 const DOWNLOAD_URL_REVOKE_DELAY_MS = 1000;
 const SFTP_HEARTBEAT_INTERVAL_MS = 30000;
@@ -79,6 +80,9 @@ export class SFTPPanel {
   private navigationGeneration = 0;
   private listReady = false;
   private pendingLists = 0;
+  private listSequence = 0;
+  private currentListId: string | null = null;
+  private taggedLists = false;
   private droppedUpload: DropBatch | null = null;
   private dropStep: DropStep | null = null;
   private entries: SFTPFileEntry[] = [];
@@ -94,7 +98,7 @@ export class SFTPPanel {
   private readonly layoutChanged = () => { if (!this.mobileLayout.matches) this.setMultiSelect(false); };
   private pendingDeleteCount = 0;
   private getWebSocketUrl: GetSFTPWebSocketUrlFn;
-  private ws: WebSocket | null = null;
+  private ws: SessionSocket | null = null;
   private connectingPromise: Promise<void> | null = null;
   private sftpWsRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingSends: (string | ArrayBuffer | Uint8Array)[] = [];
@@ -107,8 +111,7 @@ export class SFTPPanel {
   private downloadIsArchive: boolean = false;
   private downloadResolveGeneration: number = 0;
   private uploadCancelRequested: boolean = false;
-  private uploadCancelConfirmed: boolean = false;
-  private uploadCancelWaiter: Deferred<void> | null = null;
+  private uploadFailure: Error | null = null;
   private uploadWaiter = new UploadWaiter();
   private uploadQueueTail: Promise<void> = Promise.resolve();
   private uploadQueuePending: number = 0;
@@ -155,7 +158,9 @@ export class SFTPPanel {
     }
   };
 
-  constructor(getWebSocketUrl: GetSFTPWebSocketUrlFn) {
+  constructor(
+    getWebSocketUrl: GetSFTPWebSocketUrlFn
+  ) {
     this.getWebSocketUrl = getWebSocketUrl;
     this.container = this.createPanel();
     document.body.appendChild(this.container);
@@ -175,7 +180,7 @@ export class SFTPPanel {
       setStatus: (s) => this.setStatus(s),
       setIdleStatus: (s) => this.setIdleStatus(s),
       getItemsStatus: () => this.getItemsStatus(),
-      showError: (msg) => this.showError(msg),
+      isLocal: () => typeof this.getWebSocketUrl() === 'function',
     });
 
     this.localeCleanup = onLocaleChange(() => {
@@ -462,7 +467,7 @@ export class SFTPPanel {
     homeBtn.addEventListener('click', () => this.navigate('~'));
     refreshBtn.addEventListener('click', () => this.refresh());
     goBtn.addEventListener('click', () => {
-      this.navigate(pathInput.value);
+      this.navigate(pathInput.value.trim() || '.');
       this.showBreadcrumbs();
     });
     pathBar?.addEventListener('click', (e) => {
@@ -471,7 +476,7 @@ export class SFTPPanel {
     });
     pathInput.addEventListener('keydown', (e) => {
       if (e.key === 'Enter') {
-        this.navigate(pathInput.value);
+        this.navigate(pathInput.value.trim() || '.');
         this.showBreadcrumbs();
       } else if (e.key === 'Escape') {
         this.showBreadcrumbs();
@@ -573,13 +578,15 @@ export class SFTPPanel {
   hide(): void {
     this.hideContextMenu();
     this.setMultiSelect(false);
-    this.closeActiveEditor();
-    this.resetEditState();
+    this.editorCoordinator.resetEditState();
     this.resetUploadQueue();
     this.resetDownloadQueue();
     this.visible = false;
     this.container.style.transform = 'translateX(100%)';
-    this.sendJSON({ type: 'sftp_close' });
+    // 只关闭已有连接，不因收起未打开的面板而新建 WebSocket。
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      try { this.ws.send(JSON.stringify({ type: 'sftp_close' })); } catch { /* already closing */ }
+    }
     this.closeWebSocket(1000, 'SFTP panel hidden');
     this.initializing = false;
     this.sftpReady = false;
@@ -599,8 +606,7 @@ export class SFTPPanel {
 
   handleSSHReady(): void {
     this.closeWebSocket(1000, 'SSH session refreshed');
-    this.closeActiveEditor();
-    this.resetEditState();
+    this.editorCoordinator.resetEditState();
     this.resetUploadQueue();
     this.resetDownloadQueue();
     this.uploadWaiter.reset();
@@ -661,11 +667,12 @@ export class SFTPPanel {
     }
 
     this.connectingPromise = new Promise((resolve, reject) => {
-      const ws = new WebSocket(wsUrl);
+      const ws = typeof wsUrl === 'function' ? wsUrl() : new WebSocket(wsUrl);
       this.ws = ws;
       ws.binaryType = 'arraybuffer';
 
       ws.onopen = () => {
+        if (this.ws !== ws) { resolve(); return; }
         this.connectingPromise = null;
         this.startHeartbeat();
         this.flushPendingSends();
@@ -689,8 +696,8 @@ export class SFTPPanel {
       };
 
       ws.onerror = () => {
-        if (this.ws !== ws) return;
-        this.clearDropOnDisconnect();
+        if (this.ws !== ws) { resolve(); return; }
+        this.disconnectRequests();
         this.linkResolver.cancel();
         const message = t('sftp.websocketError');
         this.stopHeartbeat();
@@ -705,12 +712,13 @@ export class SFTPPanel {
       };
 
       ws.onclose = () => {
+        resolve();
         if (this.ws !== ws) return;
+        this.disconnectRequests();
         this.stopHeartbeat();
         this.ws = null;
         this.connectingPromise = null;
 
-        this.clearDropOnDisconnect();
         this.linkResolver.cancel();
         const message = t('sftp.connectionClosed');
         this.initializing = false;
@@ -755,7 +763,20 @@ export class SFTPPanel {
     }
   }
 
+  private disconnectRequests(): void {
+    this.editorCoordinator.disconnect();
+    if (this.droppedUpload || this.uploadActive || this.uploadQueuePending) {
+      this.resetUploadQueue();
+      this.hideProgress();
+    }
+    this.currentListId = null;
+    this.pendingLists = 0;
+    this.taggedLists = false;
+    this.listReady = false;
+  }
+
   private closeWebSocket(code?: number, reason?: string): void {
+    this.disconnectRequests();
     this.linkResolver.cancel();
     this.stopHeartbeat();
     if (this.sftpWsRetryTimer) {
@@ -779,7 +800,8 @@ export class SFTPPanel {
 
   // Handle messages from the backend
   handleMessage(msg: any): void {
-    if (this.handleDropReply(msg) || this.linkResolver.handleMessage(msg)) return;
+    if (this.handleDropReply(msg) || this.editorCoordinator.handleStatMessage(msg) ||
+      this.linkResolver.handleMessage(msg)) return;
     switch (msg.type) {
       case 'sftp_ready':
         this.initializing = false;
@@ -790,10 +812,7 @@ export class SFTPPanel {
         this.navigate('~');
         break;
       case 'sftp_list_result':
-        this.onListResult(msg.path, msg.entries, msg.isTruncated);
-        break;
-      case 'sftp_stat_result':
-        this.editorCoordinator.onStatAttrs(msg.attrs);
+        if (this.acceptListReply(msg.requestId)) this.onListResult(msg.path, msg.entries, msg.isTruncated);
         break;
       case 'pong':
         break;
@@ -804,18 +823,10 @@ export class SFTPPanel {
         this.onDownloadStart(msg.filename, msg.isArchive === true);
         break;
       case 'sftp_edit_start':
-        this.editorCoordinator.onEditStart(
-          typeof msg.path === 'string' ? msg.path : '',
-          Number(msg.size) || 0,
-          Number(msg.mtime) || 0
-        );
+        this.editorCoordinator.onEditStart(msg.path, msg.size, msg.mtime, msg.requestId);
         break;
       case 'sftp_edit_done':
-        this.editorCoordinator.onEditDone(
-          typeof msg.path === 'string' ? msg.path : '',
-          Number(msg.size) || 0,
-          Number(msg.mtime) || 0
-        );
+        this.editorCoordinator.onEditDone(msg.path, msg.size, msg.mtime, msg.requestId);
         break;
       case 'sftp_download_progress':
         this.onDownloadProgress(
@@ -853,9 +864,6 @@ export class SFTPPanel {
       case 'sftp_upload_complete':
         this.onUploadComplete(msg.path, msg.hash, msg.hashMatch);
         break;
-      case 'sftp_upload_cancelled':
-        this.onUploadCancelled();
-        break;
       case 'sftp_delete_result':
         this.onDeleteResult(msg.path);
         break;
@@ -869,7 +877,7 @@ export class SFTPPanel {
         this.onDeleteResult(msg.path);
         break;
       case 'sftp_closed': {
-        this.clearDropOnDisconnect();
+        this.disconnectRequests();
         this.linkResolver.cancel();
         const message = t('sftp.connectionClosed');
         this.initializing = false;
@@ -890,21 +898,15 @@ export class SFTPPanel {
   private handleSFTPError(msg: any): void {
     const operation = typeof msg.operation === 'string' ? msg.operation : '';
 
-    // 编辑器打开失败：由 openEditorForFile 统一 notify，避免双重报错；
-    // 无待决请求时才落到面板错误横幅
     if (operation === 'edit') {
-      const hadPending = this.editorCoordinator.hasPendingEditRead();
       const message = typeof msg.message === 'string' ? msg.message : '';
       const code = msg.code === 'binary' || msg.code === 'too_large' ? msg.code : undefined;
-      this.editorCoordinator.onEditError(message, code, hadPending);
+      this.editorCoordinator.onEditError(message, code, msg.requestId);
       return;
     }
-
-    if (operation === 'stat') {
-      this.editorCoordinator.onStatError();
-    }
+    if (operation === 'stat') return;
     if (operation === 'list') {
-      this.pendingLists = Math.max(0, this.pendingLists - 1);
+      if (!this.acceptListReply(msg.requestId)) return;
       this.listReady = false;
     }
 
@@ -960,7 +962,25 @@ export class SFTPPanel {
     this.showLoading();
     this.clearSelection();
     this.pendingLists++;
-    this.sendJSON({ type: 'sftp_list', path });
+    this.currentListId = `list-${++this.listSequence}`;
+    this.sendJSON({ type: 'sftp_list', path, requestId: this.currentListId });
+  }
+
+  private acceptListReply(id: unknown): boolean {
+    if (id !== undefined) {
+      this.taggedLists = true;
+      if (typeof id !== 'string' || id !== this.currentListId) return false;
+    } else {
+      // Older loopback engines serialize directory reads and do not echo IDs.
+      if (this.taggedLists) return false;
+      if (this.pendingLists > 1) {
+        this.pendingLists--;
+        return false;
+      }
+    }
+    this.currentListId = null;
+    this.pendingLists = 0;
+    return true;
   }
 
   private refresh(): void {
@@ -986,8 +1006,7 @@ export class SFTPPanel {
   private onListResult(path: string, entries: SFTPFileEntry[], isTruncated?: boolean): void {
     this.linkResolver.cancel();
     this.currentPath = path;
-    this.pendingLists = Math.max(0, this.pendingLists - 1);
-    this.listReady = this.pendingLists === 0;
+    this.listReady = true;
     this.entries = entries;
 
     const pathInput = this.container.querySelector('[data-sftp-path-input]') as HTMLInputElement;
@@ -1440,6 +1459,10 @@ export class SFTPPanel {
   private queueUploadFiles(files: File[]): void {
     const batch = files.slice();
     if (batch.length === 0) return;
+    if (!this.sftpReady) {
+      this.showError(t('sftp.disconnected'));
+      return;
+    }
 
     const targetPath = this.currentPath;
     for (const file of batch) {
@@ -1503,11 +1526,6 @@ export class SFTPPanel {
     return run;
   }
 
-  private clearDropOnDisconnect(): void {
-    if (!this.droppedUpload) return;
-    this.resetUploadQueue();
-    this.hideProgress();
-  }
 
   private resetUploadQueue(): void {
     this.droppedUpload?.controller.abort();
@@ -1519,9 +1537,8 @@ export class SFTPPanel {
     this.uploadQueuedFiles = 0;
     this.uploadActive = false;
     this.uploadCancelRequested = cancelActiveUpload;
-    this.uploadCancelConfirmed = true;
+    this.uploadFailure = null;
     this.uploadWaiter.reject(t('sftp.uploadCancelled'));
-    this.resolveUploadCancelWaiter();
     this.uploadQueueTail = Promise.resolve();
   }
 
@@ -1534,7 +1551,10 @@ export class SFTPPanel {
     const path = targetPath === '/' ? `/${file.name}` : `${targetPath}/${file.name}`;
     const generation = this.uploadQueueGeneration;
     const checkBatch = () => {
-      if (generation !== this.uploadQueueGeneration) throw new Error(t('sftp.uploadCancelled'));
+      if (generation !== this.uploadQueueGeneration || this.uploadCancelRequested) {
+        throw new Error(t('sftp.uploadCancelled'));
+      }
+      if (this.uploadFailure) throw this.uploadFailure;
       batch?.controller.signal.throwIfAborted();
     };
 
@@ -1560,12 +1580,14 @@ export class SFTPPanel {
 
     this.uploadActive = true;
     this.uploadCancelRequested = false;
-    this.uploadCancelConfirmed = false;
-    this.uploadCancelWaiter = null;
+    this.uploadFailure = null;
     this.setQueueStatus();
 
+    let remoteOpenSent = false;
     try {
+      if (!this.sftpReady) throw new Error(t('sftp.disconnected'));
       const readyPromise = this.uploadWaiter.waitReady();
+      remoteOpenSent = true;
       this.sendJSON({ type: 'sftp_upload_start', path, size: file.size, overwrite: overwriteFirst });
       let startResult = await readyPromise;
       checkBatch();
@@ -1667,10 +1689,6 @@ export class SFTPPanel {
 
       const initialPercent = file.size > 0 ? (acknowledged / file.size) * 100 : 0;
       this.showProgress(t('sftp.uploading', { name: file.name }), initialPercent);
-      if (this.uploadCancelRequested) {
-        await this.waitForUploadCancel();
-        return false;
-      }
 
       const readNextChunk = async (): Promise<Uint8Array | null> => {
         while (!pendingChunk || pendingChunkOffset >= pendingChunk.length) {
@@ -1690,9 +1708,6 @@ export class SFTPPanel {
 
       const sendNextChunk = async (): Promise<boolean> => {
         checkBatch();
-        if (this.uploadCancelRequested) {
-          throw new Error(t('sftp.uploadCancelled'));
-        }
         const value = await readNextChunk();
         checkBatch();
         if (!value) return false;
@@ -1703,17 +1718,9 @@ export class SFTPPanel {
 
       while (sendOffset < file.size || acknowledged < file.size) {
         checkBatch();
-        if (this.uploadCancelRequested) {
-          await this.waitForUploadCancel();
-          return false;
-        }
 
         // 1. 发送在途数据，直到填满当前动态窗口或已达文件末尾
         while (sendOffset < file.size && sendOffset - acknowledged < currentWindowBytes) {
-          if (this.uploadCancelRequested) {
-            await this.waitForUploadCancel();
-            return false;
-          }
           if (!(await sendNextChunk())) {
             throw new Error(t('sftp.uploadStreamEnded'));
           }
@@ -1737,11 +1744,7 @@ export class SFTPPanel {
           if (progressTimeoutId) clearTimeout(progressTimeoutId);
         }
 
-        if (this.uploadCancelRequested) {
-          await this.waitForUploadCancel();
-          return false;
-        }
-
+        checkBatch();
         if (progressAck !== null) {
           acknowledged = progressAck;
           const now = performance.now();
@@ -1781,37 +1784,34 @@ export class SFTPPanel {
       return true;
     } catch (e) {
       if (generation !== this.uploadQueueGeneration) return false;
-      if (batch) {
-        this.uploadWaiter.reset();
-        const result = await this.requestDropStep('upload');
-        if (generation !== this.uploadQueueGeneration) return false;
-        if (result !== 'ok') {
-          // Without a cleanup acknowledgement we cannot safely start the next stream.
+      // File picker and editor uploads share the same ordered cleanup as a drop.
+      // A late cancellation must never reject the next file's ready/progress waiter.
+      this.uploadWaiter.reset();
+      if (!remoteOpenSent || !this.sftpReady || !this.visible) {
+        if (batch?.controller.signal.aborted || this.uploadCancelRequested) return false;
+        throw e;
+      }
+      const result = await this.requestDropStep('upload');
+      if (generation !== this.uploadQueueGeneration) return false;
+      if (result !== 'ok') {
+        if (this.sftpReady) {
           this.resetUploadQueue();
           this.closeWebSocket(1000, 'SFTP upload cleanup unconfirmed');
           this.hideProgress();
           this.showError(t('sftp.dropCleanupFailed'));
           return false;
         }
-        this.uploadWaiter.reset(); // Discard progress from before the ordered cancel acknowledgement.
-        if (batch.controller.signal.aborted) return false;
+        if (batch?.controller.signal.aborted || this.uploadCancelRequested) return false;
         throw e;
       }
-      if (this.uploadCancelRequested) {
-        await this.waitForUploadCancel();
-        this.uploadWaiter.reset();
-        return false;
-      }
-      // 错误上报交由调用方（队列默认 showError / 编辑器保存路径 notify）
-      this.sendJSON({ type: 'sftp_upload_cancel' });
       this.uploadWaiter.reset();
+      if (batch?.controller.signal.aborted || this.uploadCancelRequested) return false;
       throw e;
     } finally {
       if (generation === this.uploadQueueGeneration) {
         this.uploadActive = false;
         this.uploadCancelRequested = false;
-        this.uploadCancelConfirmed = false;
-        this.uploadCancelWaiter = null;
+        this.uploadFailure = null;
       }
       reader?.releaseLock();
     }
@@ -2209,13 +2209,6 @@ export class SFTPPanel {
     return this.editorCoordinator.openEditorForFile(path, filename, knownSize, options);
   }
 
-  private closeActiveEditor(): void {
-    this.editorCoordinator.closeActiveEditor();
-  }
-
-  private resetEditState(): void {
-    this.editorCoordinator.resetEditState();
-  }
 
   private cancelCurrentTransfer(): void {
     const batch = this.droppedUpload;
@@ -2227,12 +2220,7 @@ export class SFTPPanel {
     }
     if (this.uploadActive) {
       this.uploadCancelRequested = true;
-      this.uploadCancelConfirmed = true;
       this.uploadWaiter.reject(t('sftp.uploadCancelled'));
-      if (!this.uploadCancelWaiter) {
-        this.uploadCancelWaiter = new Deferred<void>();
-      }
-      this.sendJSON({ type: 'sftp_upload_cancel' });
       this.hideProgress();
       this.setIdleStatus(t('sftp.uploadCancelled'));
       return;
@@ -2267,9 +2255,6 @@ export class SFTPPanel {
       return;
     }
     this.uploadActive = false;
-    this.uploadCancelRequested = false;
-    this.uploadCancelConfirmed = false;
-    this.uploadCancelWaiter = null;
     this.hideProgress();
     this.setIdleStatus(this.getItemsStatus());
     this.refresh();
@@ -2282,34 +2267,10 @@ export class SFTPPanel {
     }
   }
 
-  private onUploadCancelled(): void {
-    this.uploadCancelConfirmed = true;
-    this.uploadActive = false;
-    this.uploadWaiter.reject(t('sftp.uploadCancelled'));
-    this.hideProgress();
-    this.setIdleStatus(t('sftp.uploadCancelled'));
-    this.resolveUploadCancelWaiter();
-  }
-
   private rejectUploadWaiter(message: string): void {
-    this.uploadCancelConfirmed = true;
+    // A write can fail while File.stream() is still providing the next chunk.
+    if (this.uploadActive) this.uploadFailure = new Error(message);
     this.uploadWaiter.reject(message);
-    this.resolveUploadCancelWaiter();
-  }
-
-  private waitForUploadCancel(): Promise<void> {
-    if (this.uploadCancelConfirmed) {
-      return Promise.resolve();
-    }
-    if (!this.uploadCancelWaiter) {
-      this.uploadCancelWaiter = new Deferred<void>();
-    }
-    return this.uploadCancelWaiter.promise;
-  }
-
-  private resolveUploadCancelWaiter(): void {
-    this.uploadCancelWaiter?.resolve();
-    this.uploadCancelWaiter = null;
   }
 
   // Delete
@@ -2443,8 +2404,12 @@ export class SFTPPanel {
 
   // New File
   private async showNewFileDialog(): Promise<void> {
+    if (!this.sftpReady) {
+      this.showError(t('sftp.disconnected'));
+      return;
+    }
     const name = await promptNewFileName();
-    if (!name) return;
+    if (!name || !this.sftpReady) return;
 
     const path = this.currentPath === '/' ? `/${name}` : `${this.currentPath}/${name}`;
     const emptyFile = new File([new Uint8Array(0)], name, { type: 'text/plain' });
